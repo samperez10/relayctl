@@ -3,8 +3,10 @@
 
 Run it on the relay host after cutover, or on a test box with real upstreams:
 
-    python3 scripts/verify.py --socket /run/relayd.sock \
-        --user relayd --password "$RELAYD_PASSWORD"
+    python3 scripts/verify.py --socket /run/relayd.sock
+
+Each port has its own secret now, so there is no password to pass: the script
+asks the daemon for the exported lines and uses each port's own credential.
 
 It answers three questions the unit tests cannot:
 
@@ -52,6 +54,22 @@ def count_fds(pid):
         return len(list(Path(f"/proc/{pid}/fd").iterdir()))
     except OSError:
         return None
+
+
+def credentials(client):
+    """port -> (user, password), read from the daemon, never from argv."""
+    mapping = {}
+    for line in client.call("export").splitlines():
+        line = line.strip()
+        if not line or line.count(":") < 3:
+            continue
+        _, port, rest = line.split(":", 2)
+        user, _, password = rest.partition(":")
+        try:
+            mapping[int(port)] = (user, password)
+        except ValueError:
+            continue
+    return mapping
 
 
 async def hammer(port, user, password, seconds, results, stop):
@@ -114,11 +132,16 @@ async def main_async(args):
     replacement = row["backups"][0]
     print(f"  port {target}: {row['node']} ({row['exit_ip']}) -> {replacement}")
 
+    secrets_for = credentials(client)
+    if target not in secrets_for:
+        print(f"no exported credential for port {target}")
+        return 1
+    target_user, target_password = secrets_for[target]
     results = []
     stop = time.monotonic() + args.seconds
     pumps = [
         asyncio.create_task(
-            hammer(target, args.user, args.password, args.seconds, results, stop)
+            hammer(target, target_user, target_password, args.seconds, results, stop)
         )
         for _ in range(max(1, args.concurrency))
     ]
@@ -155,14 +178,10 @@ async def main_async(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", default=None)
-    parser.add_argument("--user", default="relayd")
-    parser.add_argument("--password", default="")
     parser.add_argument("--port", type=int, default=None, help="port to exercise")
     parser.add_argument("--seconds", type=float, default=8.0)
     parser.add_argument("--concurrency", type=int, default=3)
     args = parser.parse_args(argv)
-    if not args.password:
-        parser.error("--password is required to exercise the public ports")
     return asyncio.run(main_async(args))
 
 

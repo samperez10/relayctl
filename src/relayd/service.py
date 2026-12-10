@@ -11,12 +11,14 @@ import contextlib
 import logging
 import os
 import random
+import re
 import time
 from pathlib import Path
 
 from . import VERSION
 from .engines.singbox import SingboxEngine
-from .errors import EngineError, RelayError, SlotError
+from .credentials import CredentialStore
+from .errors import EngineError, RelayError, SlotError, StateError
 from .front import Credential, Front, Limits
 from .nodes import Registry
 from .prober import chain as chain_probe
@@ -31,15 +33,30 @@ WATCHDOG_MAX = 60.0
 
 
 class Service:
-    def __init__(self, root, *, binary="sing-box", api_port=None, credential=None, limits=None):
+    def __init__(
+        self,
+        root,
+        *,
+        binary="sing-box",
+        api_port=None,
+        username=None,
+        password=None,
+        legacy_password=None,
+        limits=None,
+        auth_grace=None,
+    ):
         self.root = Path(root)
         self.binary = str(binary)
         self.api_port = api_port
-        self.credential = credential or Credential()
+        self._username = username
+        self._password = password
+        self._legacy_password = legacy_password
+        self._auth_grace = auth_grace
         self.limits = limits
         self.registry = Registry(self.root / "nodes.json")
         self.store = StateStore(self.root / "state.json")
         self.stats = StatsStore(self.root / "stats.json")
+        self.credentials = CredentialStore(self.root / "credentials.json")
         self.state = State()
         self.settings = self.state.settings
         self.table = None
@@ -63,22 +80,25 @@ class Service:
         self.state = self.store.load()
         self.settings = self.state.settings
         self.stats.load()
+        self.credentials.load()
         if self.api_port:
             self.settings.api_port = int(self.api_port)
-        if not self.credential.enabled and self.settings.bind_ip not in LOOPBACK:
-            raise RelayError(
-                "refusing to expose an unauthenticated proxy on "
-                f"{self.settings.bind_ip}; set RELAYD_PASSWORD or --password"
-            )
+        if self._auth_grace is not None:
+            self.settings.auth_grace = int(self._auth_grace)
+        if self._username:
+            with self.credentials.locked():
+                self.credentials.set_username(self._username)
+                self.credentials.save()
         self.table = SlotTable(self.state, self.registry, self.stats, self.settings)
         self.table.validate()
+        self._seed_credentials()
         self.engine = SingboxEngine(
             self.binary,
             self.root / "engine.json",
             api_port=self.settings.api_port,
             log_path=self.root / "engine.log",
         )
-        self.front = Front(self.credential, self._limits(), on_tunnel=self._tunnel)
+        self.front = Front(self._limits(), on_tunnel=self._tunnel)
         await self._apply_engine(initial=True)
         self._started = time.time()
         self._monitor = asyncio.create_task(self._monitor_loop(), name="relayd-monitor")
@@ -118,6 +138,58 @@ class Service:
             dial=min(6.0, settings.timeout),
             header=settings.timeout,
         )
+
+    def _seed_credentials(self):
+        """Give every assigned port a secret, and honour a shared/legacy one.
+
+        A password passed as ``--password`` means "one shared secret for every
+        port" (an explicit, weaker choice). A password inherited from the old
+        install is only accepted for the grace window, so the running client
+        survives while its lines are replaced.
+        """
+        ports = [slot.port for slot in self.state.slots]
+        if not ports:
+            return
+        grace = self.settings.auth_grace
+        with self.credentials.locked():
+            if self._password:
+                self.credentials.apply_shared(self._password, ports, grace=grace)
+            changed = False
+            for port in ports:
+                if not self.credentials.configured(port):
+                    self.credentials.ensure(port)
+                    changed = True
+            if self._legacy_password:
+                self.credentials.adopt_legacy(self._legacy_password, grace=grace)
+                changed = True
+            if changed or self._password:
+                self.credentials.save()
+        if self.credentials.legacy_active():
+            LOG.warning(
+                "the previous shared password is accepted for %ss; replace the app's "
+                "lines with `relayctl export` before it expires",
+                self.settings.auth_grace,
+            )
+
+    def _credential(self, slot):
+        entry = self.credentials.secret(slot.port)
+        now = time.time()
+        passwords = []
+        if entry.password:
+            passwords.append(entry.password)
+        if entry.previous and now < entry.previous_until:
+            passwords.append(entry.previous)
+        if self.credentials.legacy_active(now):
+            passwords.append(self.credentials.legacy_password)
+        loopback = slot.bind_ip in LOOPBACK or slot.bind_ip.startswith("127.")
+        return Credential(
+            self.credentials.username,
+            passwords,
+            anonymous=loopback and not passwords,
+        )
+
+    def _ports_by_socks(self):
+        return {int(slot.socks_port): int(slot.port) for slot in self.state.slots}
 
     def _probe_host(self):
         bind = self.settings.bind_ip
@@ -159,7 +231,18 @@ class Service:
             self._save_state()
 
     async def _bind_front(self):
-        routes = {(slot.bind_ip, slot.port): slot.socks_port for slot in self.state.slots}
+        changed = False
+        for slot in self.state.slots:
+            if not self.credentials.configured(slot.port):
+                self.credentials.ensure(slot.port)
+                changed = True
+        if changed:
+            with self.credentials.locked():
+                self.credentials.save()
+        routes = {
+            (slot.bind_ip, slot.port): (slot.socks_port, self._credential(slot))
+            for slot in self.state.slots
+        }
         await self.front.rebind(routes)
         for (host, port), reason in self.front.failed.items():
             LOG.error("could not bind %s:%s (%s); the rest keeps serving", host, port, reason)
@@ -197,7 +280,9 @@ class Service:
                 "bind_ip": self.settings.bind_ip,
                 "ports": self.front.ports if self.front else [],
                 "tunnels": self.front.tunnels if self.front else 0,
-                "authenticated": self.credential.enabled,
+                "authenticated": self.front.authenticated() if self.front else False,
+                "username": self.credentials.username,
+                "rejected": self.front.rejected if self.front else 0,
             },
             "public_host": self.settings.public_host,
             "rounds": self._rounds,
@@ -232,6 +317,10 @@ class Service:
             "pinned": slot.pinned,
             "bound": bool(self.front and (slot.bind_ip, slot.port) in self.front.bound),
             "backups": backups,
+            "tunnels": (
+                self.front.tunnels_for((slot.bind_ip, slot.port)) if self.front else 0
+            ),
+            "configured": self.credentials.configured(slot.port),
         }
 
     def ports(self):
@@ -343,7 +432,12 @@ class Service:
         if node.id not in self._engine_ids:
             await self._apply_engine(extra={node.id})
         else:
-            await self.front.bind(slot.bind_ip, slot.port, slot.socks_port)
+            self.credentials.ensure(slot.port)
+            with self.credentials.locked():
+                self.credentials.save()
+            await self.front.bind(
+                slot.bind_ip, slot.port, slot.socks_port, self._credential(slot)
+            )
             selector = self.engine.last_render.selectors[slot.socks_port]
             await self.engine.set_selector(selector, node.tag)
         return self._row(slot)
@@ -351,6 +445,9 @@ class Service:
     async def slot_remove(self, port, bind_ip=None):
         slot = self.table.remove(port, bind_ip)
         await self.front.unbind(slot.bind_ip, slot.port)
+        with self.credentials.locked():
+            self.credentials.retire([slot.port])
+            self.credentials.save()
         self._save_state()
         return {"port": slot.port, "node": slot.node_id}
 
@@ -372,6 +469,92 @@ class Service:
         return result
 
     # -- probes -------------------------------------------------------------
+
+    def cred_list(self):
+        ports = [slot.port for slot in self.state.slots]
+        return self.credentials.describe(ports)
+
+    async def cred_rotate(self, port=None, all_ports=False, grace=None, password=None):
+        grace = self.settings.auth_grace if grace is None else int(grace)
+        slots = {slot.port: slot for slot in self.state.slots}
+        targets = sorted(slots) if (all_ports or port is None) else [int(port)]
+        if not targets:
+            raise RelayError("no ports assigned yet")
+        for target in targets:
+            if target not in slots:
+                raise SlotError(f"no slot on port {target}")
+        with self.credentials.locked():
+            for target in targets:
+                if password:
+                    self.credentials.set_password(target, password, grace=grace)
+                else:
+                    self.credentials.rotate(target, grace=grace)
+            self.credentials.save()
+        for target in targets:
+            slot = slots[target]
+            if self.front is not None and (slot.bind_ip, slot.port) in self.front.bound:
+                self.front.set_credential(
+                    slot.bind_ip, slot.port, self._credential(slot)
+                )
+        host = self.settings.public_host
+        lines = [
+            f"{host}:{target}:{self.credentials.username}:{self.credentials.password(target)}"
+            for target in targets
+            if host
+        ]
+        LOG.warning(
+            "rotated the credential for port(s) %s (previous valid %ss)",
+            targets,
+            grace,
+        )
+        return {
+            "rotated": targets,
+            "grace_s": grace,
+            "username": self.credentials.username,
+            "lines": lines,
+        }
+
+    async def cred_set(self, port, password, grace=None):
+        return await self.cred_rotate(port=port, grace=grace, password=password)
+
+    def _port_for_inbound(self, rule):
+        match = re.search(r"inbound=s(\d+)", str(rule or ""))
+        if not match:
+            return None
+        return self._ports_by_socks().get(SOCKS_LOW + int(match.group(1)))
+
+    async def live(self):
+        """Active tunnels as the engine sees them, mapped to public ports."""
+        empty = {"connections": [], "download": 0, "upload": 0, "available": False}
+        if self.engine is None or not self.engine.running:
+            return empty
+        try:
+            data = await self.engine.connections()
+        except (EngineError, ValueError):
+            return empty
+        nodes = {node.tag: node.id for node in self.registry.nodes()}
+        rows = []
+        for item in data.get("connections") or []:
+            meta = item.get("metadata") or {}
+            chains = item.get("chains") or []
+            rows.append(
+                {
+                    "port": self._port_for_inbound(item.get("rule")),
+                    "node": nodes.get(chains[0], chains[0]) if chains else "",
+                    "host": meta.get("host") or meta.get("destinationIP") or "",
+                    "destination": f"{meta.get('destinationIP')}:{meta.get('destinationPort')}",
+                    "source": meta.get("sourceIP") or "",
+                    "upload": int(item.get("upload") or 0),
+                    "download": int(item.get("download") or 0),
+                }
+            )
+        rows.sort(key=lambda row: (row["port"] is None, row["port"] or 0))
+        return {
+            "connections": rows,
+            "download": int(data.get("downloadTotal") or 0),
+            "upload": int(data.get("uploadTotal") or 0),
+            "available": True,
+        }
 
     async def _probe_ids(self, ids):
         if not ids:
@@ -469,8 +652,8 @@ class Service:
         result = await chain_probe(
             slot.port,
             self.settings,
-            user=self.credential.user,
-            password=self.credential.password,
+            user=self.credentials.username,
+            password=self.credentials.password(slot.port),
         )
         node = self.registry.get(slot.node_id)
         self.stats.set(
@@ -521,19 +704,22 @@ class Service:
 
     # -- export and firewall ------------------------------------------------
 
-    def export(self, host=None):
+    def export(self, host=None, port=None):
         host = host or self.settings.public_host
         if not host:
             raise RelayError(
                 "no public host configured; set it with "
                 "`relayctl settings set public_host <ip>` or pass --host"
             )
-        if not self.credential.enabled:
-            raise RelayError("no proxy password configured; refusing to export open proxy lines")
-        lines = [
-            f"{host}:{slot.port}:{self.credential.user}:{self.credential.password}"
-            for slot in self.table.slots()
-        ]
+        ports = [slot.port for slot in self.table.slots()]
+        if port is not None:
+            if int(port) not in ports:
+                raise SlotError(f"no slot on port {port}")
+            ports = [int(port)]
+        try:
+            lines = self.credentials.lines(host, ports)
+        except StateError as exc:
+            raise RelayError(str(exc)) from None
         return "\n".join(lines) + ("\n" if lines else "")
 
     def firewall(self):

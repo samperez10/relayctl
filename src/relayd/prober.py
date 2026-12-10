@@ -31,7 +31,7 @@ class ChainResult:
 
     @property
     def ok(self):
-        return self.status == 200 and self.markers_ok and not self.blocked
+        return 200 <= self.status < 400 and self.markers_ok and not self.blocked
 
 
 async def liveness(socks_port, url, *, timeout=8.0):

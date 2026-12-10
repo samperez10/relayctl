@@ -32,8 +32,8 @@ STATE_VERSION = 1
 STATS_VERSION = 1
 
 DEFAULT_PROBE_URL = "http://www.gstatic.com/generate_204"
-DEFAULT_CHAIN_URL = "https://keycashv2.pro/?c=login"
-DEFAULT_CHAIN_MARKERS = ("identifier", "password")
+DEFAULT_CHAIN_URL = DEFAULT_PROBE_URL
+DEFAULT_CHAIN_MARKERS = ()
 DEFAULT_CHAIN_BLOCKERS = ("just a moment", "cf-chl", "challenge-platform")
 
 
@@ -85,6 +85,7 @@ class Settings:
     drain_grace: float = 5.0
     failures: int = 2
     cooldown: int = 600
+    auth_grace: int = 900
     auto_swap: bool = True
     max_outbounds: int = 200
     api_port: int = 19190
@@ -105,6 +106,7 @@ class Settings:
         self.drain_grace = _as_float(self.drain_grace, 5.0, low=0.0, high=60.0)
         self.failures = _as_int(self.failures, 2, low=1, high=20)
         self.cooldown = _as_int(self.cooldown, 600, low=10, high=86400)
+        self.auth_grace = _as_int(self.auth_grace, 900, low=0, high=86400)
         self.auto_swap = bool(self.auto_swap)
         self.max_outbounds = _as_int(self.max_outbounds, 200, low=1, high=1000)
         self.api_port = _as_int(self.api_port, 19190, low=1024, high=65535)
@@ -127,6 +129,7 @@ class Settings:
                 "drain_grace",
                 "failures",
                 "cooldown",
+                "auth_grace",
                 "auto_swap",
                 "max_outbounds",
                 "api_port",

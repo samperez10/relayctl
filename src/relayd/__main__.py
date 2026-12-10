@@ -7,10 +7,10 @@ import contextlib
 import logging
 import os
 import signal
+import sys
 
-from . import VERSION
+from . import AUTHOR, VERSION
 from .control import ControlServer, default_root, default_socket
-from .front import Credential
 from .service import Service
 
 
@@ -24,12 +24,14 @@ def _configure(verbose):
 async def _serve(args):
     root = args.root or default_root()
     socket_path = args.socket or default_socket()
-    credential = Credential(args.user, args.password)
     service = Service(
         root,
         binary=args.binary,
         api_port=args.api_port,
-        credential=credential,
+        username=args.user,
+        password=args.password or None,
+        legacy_password=args.legacy_password or None,
+        auth_grace=args.auth_grace,
     )
     await service.start()
     control = ControlServer(socket_path, service)
@@ -65,8 +67,26 @@ def main(argv=None):
     run.add_argument("--api-port", type=int, default=None)
     run.add_argument("--user", default=os.environ.get("RELAYD_USER", "relayd"))
     run.add_argument(
-        "--password", default=os.environ.get("RELAYD_PASSWORD", ""), help="proxy password"
+        "--password",
+        default=os.environ.get("RELAYD_PASSWORD", ""),
+        help="one shared secret for every port (weaker than the default)",
     )
+    run.add_argument(
+        "--legacy-password",
+        default=os.environ.get("RELAYD_LEGACY_PASSWORD", ""),
+        help="accept this old shared secret for --auth-grace seconds only",
+    )
+    run.add_argument(
+        "--auth-grace",
+        type=int,
+        default=None,
+        help="seconds a rotated or legacy secret stays valid",
+    )
+    if argv is None:
+        argv = sys.argv[1:]
+    if "--version" in argv:
+        print(f"relayd {VERSION} by {AUTHOR}")
+        return 0
     args = parser.parse_args(argv)
     if args.command not in (None, "run"):
         parser.error(f"unknown command {args.command!r}")

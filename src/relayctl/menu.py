@@ -1,235 +1,200 @@
-"""Interactive menu. Thin wrapper: every action is a control-socket call."""
+"""``relayctl`` with no arguments: a menu over the same operations.
+
+Two front-ends, one set of calls:
+
+* a terminal gets :mod:`relayctl.tui`, which keeps a fixed header and a
+  selected row instead of reprinting the menu after every keystroke;
+* anything else (a pipe, ``ssh host 'relayctl'``, cron) gets one status line and
+  a hint, because a menu without a terminal is how scripts hang.
+
+``--plain`` forces a line REPL for people who prefer scrollback. Destructive
+operations stay in the verbs: a menu that removes a port from a stray keypress
+is worse than one that says which command to type.
+"""
 
 from __future__ import annotations
 
-import json
 import sys
 
-from relayd.control import LONG_TIMEOUT, ControlClient, default_socket
+from relayd.control import ControlClient, default_socket
 from relayd.errors import RelayError
-from relayd.slots import PUBLIC_HIGH, PUBLIC_LOW
 
-from .cli import table
+from . import render
 
-MENU = """
-  1  ports        assigned ports, upstreams, exit IPs, health
-  2  nodes        inventory: tier, latency, score, state
-  3  add port     bind a public port to a node
-  4  swap         move a port to another node, without dropping the listener
-  5  health       probe every port, optionally the full public path
-  6  settings     view or change tunables
-  7  export       host:port:user:pass lines for the app
-  8  firewall     one-shot ufw / cloud rules for the whole range
-  q  quit
+HEADER = {
+    "ports": "a table of every public port: upstream, exit IP, latency, health",
+    "nodes": "the inventory: tier, score, whether it is in use",
+    "check": "liveness of every port, or the whole public path",
+    "lines": "the host:port:user:pass rows to paste into the app",
+    "secrets": "one password per port, with its age and rotation grace",
+    "live": "tunnels that are open right now",
+    "logs": "recent daemon journal and engine.log",
+    "settings": "tunables, as key = value",
+    "firewall": "the rules the assigned range needs",
+}
+
+HELP = """\
+  ports      every public port: upstream, exit IP, latency, health
+  nodes      the inventory, with score and state
+  check      liveness of each port; `check chain` uses the public path
+  lines      the host:port:user:pass rows for the app
+  secrets    per-port passwords, their age and grace
+  live       tunnels open right now
+  logs       recent journal and engine output
+  settings   tunables
+  firewall   rules for the range
+  ?          this list
+  q          quit
+
+Change something with a verb: relayctl slot add|swap|rm, node import|enable,
+cred rotate. Bare `relayctl` on a terminal opens the full-screen menu.\
 """
 
 
-def ask(prompt, default=None):
-    suffix = f" [{default}]" if default not in (None, "") else ""
+def _status(client):
     try:
-        answer = input(f"{prompt}{suffix}: ").strip()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        raise SystemExit(0)
-    return answer or (default if default is not None else "")
+        return client.call("status")
+    except RelayError as exc:
+        print(f"relayd: {exc}")
+        return None
 
 
-def show_ports(client):
-    rows = client.call("ports")
-    if not rows:
-        print("  no slots assigned")
-        return
-    print(
-        table(
-            [
-                (
-                    row["port"],
-                    row["node"],
-                    row["tier"],
-                    row["label"][:26],
-                    row["exit_ip"] or "-",
-                    "-" if row["latency_ms"] is None else f"{row['latency_ms']:.0f}",
-                    "ok" if row["healthy"] else "down",
-                    row["chain_ok"] if row["chain_ok"] is not None else "-",
-                )
-                for row in rows
-            ],
-            ["port", "node", "tier", "label", "exit", "ms", "health", "chain"],
-        )
-    )
+def _print_block(block):
+    for line in block.lines():
+        print(line)
 
 
-def show_nodes(client):
-    rows = client.call("nodes")
-    if not rows:
-        print("  inventory is empty")
-        return
-    print(
-        table(
-            [
-                (
-                    row["id"],
-                    row["tier"],
-                    row["scheme"],
-                    row["server"],
-                    "-" if row["latency_ms"] is None else f"{row['latency_ms']:.0f}",
-                    row["score"],
-                    "on" if row["enabled"] else "off",
-                    "in use" if row["assigned"] else "",
-                )
-                for row in rows
-            ],
-            ["node", "tier", "scheme", "server", "ms", "score", "state", ""],
-        )
-    )
+def command_ports(client, *_):
+    _print_block(render.ports_block(client.call("ports"), _width()))
 
 
-def next_free_port(client):
-    used = {row["port"] for row in client.call("ports")}
-    for port in range(PUBLIC_LOW, PUBLIC_HIGH + 1):
-        if port not in used:
-            return port
-    return None
+def command_nodes(client, *_):
+    _print_block(render.nodes_block(client.call("nodes"), _width()))
 
 
-def best_node(client):
-    rows = [row for row in client.call("nodes") if row["enabled"] and not row["assigned"]]
-    rows.sort(key=lambda row: (-(row["score"] or 0), row["label"].lower()))
-    return rows[0]["id"] if rows else ""
+def command_lines(client, *_):
+    text = client.call("export") or ""
+    print(text, end="" if text.endswith("\n") else "\n")
 
 
-def action_ports(client):
-    show_ports(client)
+def command_secrets(client, *_):
+    _print_block(render.secrets_block(client.call("cred.list"), _width()))
 
 
-def action_nodes(client):
-    show_nodes(client)
-    answer = ask("probe all nodes now? (y/N)", "n").lower()
-    if answer.startswith("y"):
-        result = client.call("node.probe", timeout=LONG_TIMEOUT)
-        ok = sum(1 for item in result.values() if item.get("ok"))
-        print(f"  {ok}/{len(result)} healthy")
+def command_live(client, *_):
+    _print_block(render.live_block(client.call("live"), _width()))
 
 
-def action_add_port(client):
-    port = next_free_port(client)
-    if port is None:
-        print("  every public port is assigned")
-        return
-    chosen = ask("port", port)
-    node = ask("node (blank = best available)", best_node(client))
-    if not node:
-        print("  no enabled node available; import one first")
-        return
-    row = client.call("slot.add", port=int(chosen), node_id=node)
-    print(f"  {row['bind_ip']}:{row['port']} -> {row['node']} (engine port {row['socks_port']})")
+def command_settings(client, *_):
+    for line in render.settings_lines(client.call("settings.get")):
+        print(line)
 
 
-def action_swap(client):
-    show_ports(client)
-    port = ask("port to move")
-    if not port.isdigit():
-        print("  not a port")
-        return
-    node = ask("new node", best_node(client))
-    force = ask("cross tiers? (y/N)", "n").lower().startswith("y")
-    result = client.call("slot.swap", port=int(port), node_id=node, force=force)
-    print(f"  {result['port']}: {result['old']} -> {result['new']}")
-
-
-def action_health(client):
-    chain = ask("check the full public path too? (y/N)", "n").lower().startswith("y")
-    if chain:
-        result = client.call("chain", timeout=LONG_TIMEOUT)
-        for port, item in sorted(result.items(), key=lambda pair: int(pair[0])):
-            state = "ok" if item["ok"] else "FAIL"
-            detail = item.get("error") or f"HTTP {item['status']} in {item['ms']}ms"
-            print(f"  {port}  {state:5s} {detail}")
-        return
-    result = client.call("probe", timeout=LONG_TIMEOUT)
-    for port, item in sorted(result.items(), key=lambda pair: int(pair[0])):
-        if item["ok"]:
-            print(f"  {port}  ok   {item['latency_ms']:.0f}ms  exit {item.get('exit_ip', '-')}")
-        else:
-            print(f"  {port}  FAIL {item.get('error', '')}")
-
-
-def action_settings(client):
-    data = client.call("settings.get")
-    print(json.dumps(data, indent=2))
-    change = ask("change (key=value, blank to keep)", "")
-    if not change:
-        return
-    key, separator, value = change.partition("=")
-    if not separator:
-        print("  expected key=value")
-        return
-    coerced = value
-    for cast in (int, float):
-        try:
-            coerced = cast(value)
-            break
-        except ValueError:
-            continue
-    data = client.call("settings.set", **{key.strip(): coerced})
-    print(json.dumps(data, indent=2))
-
-
-def action_export(client):
-    text = client.call("export")
-    print(text, end="")
-    path = ask("write to file (blank to skip)", "")
-    if path:
-        from relayd.files import write_atomic
-
-        write_atomic(path, text)
-        print(f"  wrote {len(text.splitlines())} lines to {path}")
-
-
-def action_firewall(client):
-    data = client.call("firewall")
-    for rule in data["rules"]:
+def command_firewall(client, *_):
+    for rule in client.call("firewall").get("rules") or []:
         print(f"  {rule}")
 
 
-ACTIONS = {
-    "1": action_ports,
-    "2": action_nodes,
-    "3": action_add_port,
-    "4": action_swap,
-    "5": action_health,
-    "6": action_settings,
-    "7": action_export,
-    "8": action_firewall,
+def command_check(client, *args):
+    chain = bool(args and args[0].startswith("chain"))
+    from relayd.control import LONG_TIMEOUT
+
+    result = client.call("chain" if chain else "probe", timeout=LONG_TIMEOUT)
+    for port, item in sorted(result.items(), key=lambda pair: int(pair[0])):
+        if item.get("ok"):
+            detail = item.get("error") or f"{item.get('latency_ms', 0):.0f}ms"
+            print(f"  {port}  ok    {detail}")
+        else:
+            print(f"  {port}  FAIL  {item.get('error') or item.get('status')}")
+
+
+def command_logs(client, *_):
+    import subprocess
+    from pathlib import Path
+
+    try:
+        result = subprocess.run(
+            ["journalctl", "-u", "relayd", "-n", "40", "--no-pager", "-o", "cat"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        print(result.stdout.rstrip() or "  (no journal entries)")
+    except (OSError, subprocess.SubprocessError):
+        print("  journalctl is not available here")
+    engine_log = Path("/etc/relayd/engine.log")
+    if engine_log.exists():
+        print("  -- engine.log --")
+        try:
+            tail = engine_log.read_text(errors="replace").splitlines()[-20:]
+            print("\n".join(f"  {line}" for line in tail))
+        except OSError as exc:
+            print(f"  unreadable: {exc}")
+
+
+COMMANDS = {
+    "ports": command_ports,
+    "nodes": command_nodes,
+    "check": command_check,
+    "lines": command_lines,
+    "secrets": command_secrets,
+    "live": command_live,
+    "logs": command_logs,
+    "settings": command_settings,
+    "firewall": command_firewall,
 }
 
 
-def run(args=None):
-    if not sys.stdin.isatty():
-        print("the menu needs a terminal; use a verb such as `relayctl ports`")
-        return 2
-    client = ControlClient(getattr(args, "socket", None) or default_socket())
+def _width():
+    try:
+        return max(40, __import__("shutil").get_terminal_size().columns - 1)
+    except OSError:
+        return render.DEFAULT_WIDTH
+
+
+def run_plain(client):
+    """Line REPL: the header is printed once, not after every command."""
+    status = _status(client)
+    if status is None:
+        return 1
+    print(render.status_line(status, width=_width()))
+    print(" ? for commands, q to quit")
     while True:
         try:
-            status = client.call("status")
-        except RelayError as exc:
-            print(f"relayd: {exc}")
-            return 1
-        print(
-            f"\nrelayd {status['version']}  {status['slots']} ports  "
-            f"{status['nodes']} nodes  engine "
-            f"{'up' if status['engine']['running'] else 'down'}"
-        )
-        print(MENU)
-        choice = ask("choice")
-        if choice.lower() in ("q", "quit", "exit"):
+            raw = input("relayd › ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
             return 0
-        action = ACTIONS.get(choice)
-        if action is None:
+        if not raw:
+            continue
+        if raw in ("q", "quit", "exit"):
+            return 0
+        if raw in ("?", "help", "h"):
+            print(HELP)
+            continue
+        name, *args = raw.split()
+        handler = COMMANDS.get(name)
+        if handler is None:
+            print(f" unknown command {name!r} — ? for the list")
             continue
         try:
-            action(client)
+            handler(client, *args)
         except RelayError as exc:
-            print(f"  {exc}")
-        except KeyboardInterrupt:
-            return 0
+            print(f" {exc}")
+
+
+def run(args=None):
+    client = ControlClient(getattr(args, "socket", None) or default_socket())
+    plain = bool(getattr(args, "plain", False))
+    if plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if plain:
+            return run_plain(client)
+        status = _status(client)
+        if status is None:
+            return 1
+        print(render.status_line(status, width=_width()))
+        print(" no terminal here; use `relayctl <verb>` or `relayctl --plain`")
+        return 0
+    from . import tui
+
+    return tui.run(client, socket_path=getattr(args, "socket", None))

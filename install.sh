@@ -14,7 +14,7 @@
 #   --allow-from IP      source allowed by the printed firewall rule
 #   --public-host IP     address in the exported proxy lines (auto-detected)
 #   --reality N          Reality slots to assign (default 13)
-#   --password SECRET    proxy password (default: generate once, then keep)
+#   --password SECRET    one shared secret for every port (weaker)
 #   --nodes FILE         inventory (default seeds/inventory.json)
 #   --binary FILE        use this sing-box binary instead of downloading
 #   --no-swap            never add swap
@@ -224,7 +224,8 @@ EXISTING_USER=""
 if [ -f "$ENV_FILE" ]; then
   EXISTING_USER="$(sed -n 's/^RELAYD_USER=//p' "$ENV_FILE" | head -1)"
 fi
-note "credentials: ${RELAYD_USER:-${EXISTING_USER:-relayd}} (${EXISTING_USER:+existing}${EXISTING_USER:-new} account)"
+note "username: ${RELAYD_USER:-${EXISTING_USER:-relayd}} (${EXISTING_USER:+existing}${EXISTING_USER:-new} account)"
+note "secrets:  one random secret per port"
 if [ "$YES" = 0 ] && [ -t 0 ]; then
   note "             will prompt for username and password"
 else
@@ -380,7 +381,7 @@ note "installed /usr/local/bin/relayctl"
 # --------------------------------------------------------------------------- #
 
 say "credentials"
-[ -z "$PASSWORD" ] && PASSWORD="$(read_password)"
+SAVED_PASSWORD="$(read_password)"
 DEFAULT_USER="${RELAYD_USER:-${EXISTING_USER:-relayd}}"
 USER_NAME="$DEFAULT_USER"
 
@@ -396,38 +397,34 @@ if [ "$INTERACTIVE" = 1 ]; then
     fi
     warn "no spaces and no ':' in the username"
   done
-  if [ -n "$PASSWORD" ]; then
-    ask_secret "proxy password [Enter keeps the current one]"
-  else
-    ask_secret "proxy password [Enter generates one]"
-  fi
-  [ -n "$REPLY" ] && PASSWORD="$REPLY"
 fi
 
-if [ -z "$PASSWORD" ]; then
-  PASSWORD="$("$PYTHON" -c 'import secrets; print(secrets.token_urlsafe(24))')"
-  note "generated a 24-character password"
-fi
-
-if ! credential_ok "$PASSWORD"; then
-  if [ "$INTERACTIVE" = 0 ]; then
-    die "the configured password contains a space or ':', which would corrupt every exported line"
-  fi
-  while ! credential_ok "$PASSWORD"; do
-    warn "no spaces and no ':' in the password"
-    ask_secret "proxy password"
-    [ -n "$REPLY" ] && PASSWORD="$REPLY"
-  done
+if [ -n "${PASSWORD:-}" ] && ! credential_ok "$PASSWORD"; then
+  die "--password contains a space or ':', which would corrupt every exported line"
 fi
 
 umask 077
 {
   printf 'RELAYD_USER=%s\n' "$USER_NAME"
-  printf 'RELAYD_PASSWORD=%s\n' "$PASSWORD"
   printf 'RELAYD_BINARY=%s\n' "$SINGBOX"
+  if [ -n "${PASSWORD:-}" ]; then
+    # An explicit shared secret: weaker, but someone asked for it.
+    printf 'RELAYD_PASSWORD=%s\n' "$PASSWORD"
+  elif [ -n "$SAVED_PASSWORD" ] && [ ! -f "$CONF/credentials.json" ]; then
+    # Upgrading a box that used one shared password: keep it valid only for the
+    # grace window so the running client survives while its lines are replaced.
+    printf 'RELAYD_LEGACY_PASSWORD=%s\n' "$SAVED_PASSWORD"
+    printf 'RELAYD_AUTH_GRACE=%s\n' "${AUTH_GRACE:-900}"
+  fi
 } > "$ENV_FILE"
 chmod 0600 "$ENV_FILE"
-note "wrote $ENV_FILE (user $USER_NAME)"
+if [ -n "${PASSWORD:-}" ]; then
+  note "wrote $ENV_FILE (user $USER_NAME, one shared secret as requested)"
+elif [ -n "$SAVED_PASSWORD" ] && [ ! -f "$CONF/credentials.json" ]; then
+  note "wrote $ENV_FILE (user $USER_NAME; the old shared secret is accepted for ${AUTH_GRACE:-900}s)"
+else
+  note "wrote $ENV_FILE (user $USER_NAME; a random secret per port)"
+fi
 
 # --------------------------------------------------------------------------- #
 # Step 6 - unit and legacy ports
@@ -516,9 +513,10 @@ fi
 
 echo
 say "done"
-note "password: in $ENV_FILE (relayctl export shows it in the lines above)"
+note "secrets:  one per port; `relayctl export` prints them, `relayctl cred list` shows age"
+note "rotate:   relayctl cred rotate <port>   (old secret stays valid 15 min)"
 note "ports:    relayctl ports"
-note "health:   relayctl test --chain        verify: python3 $PREFIX/scripts/verify.py --socket $SOCKET --password \"\$(sed -n 's/^RELAYD_PASSWORD=//p' $ENV_FILE)\""
+note "health:   relayctl test --chain        verify: python3 $PREFIX/scripts/verify.py --socket $SOCKET"
 note "change:   relayctl slot swap <port> <node>   relayctl slot add <port> <node>"
 note "menu:     relayctl"
 if [ "$GATE" = 1 ]; then

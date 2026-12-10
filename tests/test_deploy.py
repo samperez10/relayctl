@@ -108,12 +108,14 @@ class CredentialPromptTests(unittest.TestCase):
     def setUp(self):
         self.text = INSTALL.read_text()
 
-    def test_it_asks_for_a_username_and_a_password(self):
+    def test_it_asks_for_a_username_and_generates_a_secret_per_port(self):
         self.assertIn("proxy username", self.text)
-        self.assertIn("[Enter keeps the current one]", self.text)
-        self.assertIn("[Enter generates one]", self.text)
+        self.assertIn("one random secret per port", self.text)
+        # The shared password is now an exception, not the default.
+        self.assertIn("RELAYD_LEGACY_PASSWORD", self.text)
+        self.assertIn('if [ -n "${PASSWORD:-}" ]', self.text)
 
-    def test_the_password_is_read_without_echo(self):
+    def test_a_typed_secret_is_read_without_echo(self):
         self.assertIn("read -rs", self.text)
 
     def test_it_only_asks_with_a_terminal_and_without_yes(self):

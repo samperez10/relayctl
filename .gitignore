@@ -9,6 +9,7 @@ dist/
 nodes.json
 state.json
 stats.json
+credentials.json
 relayd.env
 *.log
 

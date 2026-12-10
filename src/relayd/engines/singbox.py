@@ -340,6 +340,13 @@ class SingboxEngine:
             raise EngineError(f"engine has no outbound named {tag}")
         return json.loads(body.decode("utf-8", "replace"))
 
+    async def connections(self):
+        """Active tunnels and byte totals from the control API."""
+        status, body = await asyncio.to_thread(self._request, "/connections")
+        if status != 200:
+            raise EngineError("engine control API did not return connections")
+        return json.loads(body.decode("utf-8", "replace"))
+
     async def members(self):
         status, body = await asyncio.to_thread(self._request, "/proxies")
         if status != 200:

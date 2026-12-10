@@ -56,9 +56,11 @@ What it does, in order:
 2. swap, only below 900 MB of RAM and only when none exists
 3. sing-box into `/usr/local/bin` (skipped when already there)
 4. code into `/opt/relayd`, `/usr/local/bin/relayctl`
-5. prompts for the proxy username (default `relayd`) and password — Enter keeps
-   the stored one, or generates a 24-character secret — then writes
-   `/etc/relayd/relayd.env` 0600. `--yes` skips the prompts.
+5. prompts for the proxy username (default `relayd`) and writes
+   `/etc/relayd/relayd.env` 0600. There is no shared password: every port gets
+   its own random secret the first time the daemon binds it. `--yes` skips the
+   prompt. Upgrading a box that used one shared password keeps that password
+   valid for `auth_grace` (900 s) while the rows are replaced.
 6. unit installed, `keycash-forwarder` stopped and disabled if it holds the ports
 7. daemon started, socket waited for, journal printed if it dies
 8. inventory copied to `/etc/relayd/seeds/inventory.json` and imported
@@ -86,8 +88,18 @@ A range rule is what makes `relayctl slot add` a purely local operation later.
 relayctl export
 ```
 
-Paste all 25 lines into Settings -> Proxies, then run Check. The password is new
-unless you passed `--password`, so the 12 old lines no longer match either.
+Paste all 25 lines into Settings -> Proxies, then run Check. Every line carries a
+different secret, so nothing from an older install matches. If you cannot paste
+immediately, the previous shared secret (or the rotated one) stays valid for the
+grace window, then stops.
+
+Check the age of any secret, and rotate one without touching the others:
+
+```sh
+relayctl cred list
+relayctl cred rotate 4013          # old secret valid 15 more minutes
+relayctl export --port 4013        # the new row to paste
+```
 
 ## Rollback
 
@@ -110,7 +122,9 @@ relayctl slot add 4026 <node>        # new public port, hot, no restart
 relayctl slot swap 4013 <node>       # move a port, hot, ~30 ms
 relayctl slot rm 4026                # free a port
 relayctl nodes --tier premium        # ranked inventory with scores
-relayctl                              # numbered menu over all of the above
+relayctl cred rotate 4013            # new secret for one port, hot
+relayctl live                        # tunnels open right now
+relayctl                              # full-screen menu over all of the above
 ```
 
 To change the inventory, rebuild `seeds/inventory.json`, re-upload, and run
@@ -126,6 +140,8 @@ kept, and only new nodes are probed.
 | sing-box dies | in-daemon watchdog notices within 10 s, re-applies the config |
 | one public port is occupied at start | that port logs an error, the rest serve; `ports` shows `bound:false` |
 | an upstream stops answering | probes quarantine it and promote the best same-tier standby |
+| a secret is rotated | new one live at once, old one valid for the grace window |
+| someone guesses at a port | 407 is logged, and a source over budget stops being answered |
 | a new upstream is added | one config apply, ~100 ms engine restart, front drained and retried |
 
 The watchdog is what takes a broken relay from "every port answers 502 until

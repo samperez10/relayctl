@@ -14,6 +14,8 @@ import asyncio
 import base64
 import contextlib
 import hmac
+import logging
+import time
 from dataclasses import dataclass
 from functools import partial
 from urllib.parse import urlsplit
@@ -21,7 +23,9 @@ from urllib.parse import urlsplit
 from .errors import FrontError, SocksError
 from .net import socks_connect
 
+LOG = logging.getLogger("relayd")
 CHUNK = 65536
+LOOPBACK = {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"}
 
 
 @dataclass(slots=True)
@@ -34,50 +38,76 @@ class Limits:
     max_header: int = 16384
     high_water: int = 262144
     retries: int = 1
+    auth_fail_limit: int = 30
+    auth_fail_window: float = 60.0
 
 
 class Credential:
-    """One global Basic credential for every public port."""
+    """The Basic credential for one public port.
 
-    def __init__(self, user="", password=""):
+    ``passwords`` holds every secret still acceptable on that port: the current
+    one, the previous one while its rotation grace lasts, and the shared legacy
+    password while a migration grace lasts. ``anonymous`` exists only for a
+    loopback development bind and is refused on a public address.
+    """
+
+    __slots__ = ("user", "passwords", "anonymous")
+
+    def __init__(self, user="", passwords=(), anonymous=False):
         self.user = user or ""
-        self.password = password or ""
-        self._expected = f"{self.user}:{self.password}".encode()
+        self.passwords = tuple(secret for secret in passwords if secret)
+        self.anonymous = bool(anonymous)
 
     @property
     def enabled(self):
-        return bool(self.password)
+        return self.anonymous or bool(self.passwords)
 
     def accepts(self, head):
-        if not self.enabled:
+        if self.anonymous:
             return True
+        if not self.passwords:
+            return False
+        supplied = self._token(head)
+        if supplied is None:
+            return False
+        prefix = self.user.encode() + b":"
+        for password in self.passwords:
+            if hmac.compare_digest(supplied, prefix + password.encode()):
+                return True
+        return False
+
+    @staticmethod
+    def _token(head):
         for line in head.split(b"\r\n")[1:]:
             name, _, value = line.partition(b":")
             if name.strip().lower() != b"proxy-authorization":
                 continue
             scheme, _, token = value.strip().partition(b" ")
             if scheme.lower() != b"basic":
-                return False
+                return None
             try:
-                supplied = base64.b64decode(token.strip(), validate=False)
+                return base64.b64decode(token.strip(), validate=False)
             except ValueError:
-                return False
-            return hmac.compare_digest(supplied, self._expected)
-        return False
+                return None
+        return None
 
 
 class Front:
     """Listener manager and tunnel pump."""
 
-    def __init__(self, credential, limits=None, on_tunnel=None):
-        self.credential = credential
+    def __init__(self, limits=None, on_tunnel=None):
         self.limits = limits or Limits()
         self.on_tunnel = on_tunnel
         self._servers = {}
         self._routes = {}
+        self._creds = {}
         self._gates = {}
         self._global = asyncio.Semaphore(self.limits.global_cap)
         self._tunnels = 0
+        self._port_tunnels = {}
+        self._fails = {}
+        self._reject_log = {}
+        self.rejected = 0
         self.failed = {}
 
     # -- lifecycle ----------------------------------------------------------
@@ -90,14 +120,51 @@ class Front:
     def tunnels(self):
         return self._tunnels
 
+    def tunnels_for(self, key):
+        return self._port_tunnels.get(key, 0)
+
+    @property
+    def port_tunnels(self):
+        return dict(self._port_tunnels)
+
+    def credential_for(self, host, port):
+        return self._creds.get((str(host), int(port)))
+
+    def set_credential(self, host, port, credential):
+        """Replace a listener's credential in place (hot rotation)."""
+        key = (str(host), int(port))
+        if key not in self._servers:
+            raise FrontError(f"{key[0]}:{key[1]} is not bound")
+        if credential is None or not credential.enabled:
+            raise FrontError(
+                f"refusing to leave {key[0]}:{key[1]} without a credential"
+            )
+        self._creds[key] = credential
+        return credential
+
+    def authenticated(self, host=None, port=None):
+        if host is not None and port is not None:
+            credential = self.credential_for(host, port)
+            return bool(credential and credential.enabled and not credential.anonymous)
+        return all(
+            credential is not None and credential.enabled and not credential.anonymous
+            for credential in self._creds.values()
+        )
+
     @property
     def ports(self):
         return sorted(port for _, port in self._routes)
 
-    async def bind(self, host, port, socks_port):
+    async def bind(self, host, port, socks_port, credential=None):
         key = (str(host), int(port))
         if key in self._servers:
             raise FrontError(f"{key[0]}:{key[1]} is already bound")
+        if key[0] not in LOOPBACK and (credential is None or not credential.enabled):
+            # Never expose an open relay: a public listener without a secret is
+            # a mistake, not a configuration.
+            raise FrontError(
+                f"refusing to bind {key[0]}:{key[1]} without a credential"
+            )
         try:
             server = await asyncio.start_server(
                 partial(self._handle, key), key[0], key[1], limit=65536, backlog=256
@@ -106,6 +173,13 @@ class Front:
             raise FrontError(f"could not bind {key[0]}:{key[1]}: {exc}") from None
         self._servers[key] = server
         self._routes[key] = int(socks_port)
+        # A loopback listener without a secret is a development bind: it has to
+        # be anonymous rather than "no credential", or nothing could ever use it.
+        self._creds[key] = (
+            credential
+            if credential is not None
+            else Credential(anonymous=key[0] in LOOPBACK)
+        )
         self._gates[key] = asyncio.Semaphore(self.limits.per_slot_cap)
         self.failed.pop(key, None)
         return server
@@ -114,7 +188,9 @@ class Front:
         key = (str(host), int(port))
         server = self._servers.pop(key, None)
         self._routes.pop(key, None)
+        self._creds.pop(key, None)
         self._gates.pop(key, None)
+        self._port_tunnels.pop(key, None)
         if server is None:
             return False
         server.close()
@@ -123,18 +199,31 @@ class Front:
         return True
 
     async def rebind(self, routes):
-        """Make the live listeners match ``routes`` exactly."""
-        wanted = {(str(host), int(port)): int(socks) for (host, port), socks in routes.items()}
+        """Make the live listeners match ``routes`` exactly.
+
+        Each value is ``(socks_port, credential)``; a bare int is accepted for a
+        loopback development bind, where no secret is required.
+        """
+        wanted = {}
+        for (host, port), value in routes.items():
+            key = (str(host), int(port))
+            if isinstance(value, tuple):
+                socks, credential = value
+            else:
+                socks, credential = value, None
+            wanted[key] = (int(socks), credential)
         for key in list(self._servers):
             if key not in wanted:
                 await self.unbind(*key)
         self.failed = {}
-        for key, socks in wanted.items():
+        for key, (socks, credential) in wanted.items():
             if key in self._servers:
                 self._routes[key] = socks
+                if credential is not None:
+                    self._creds[key] = credential
                 continue
             try:
-                await self.bind(key[0], key[1], socks)
+                await self.bind(key[0], key[1], socks, credential)
             except FrontError as exc:
                 # One occupied port must not cost the other 99 their listener.
                 self.failed[key] = str(exc)
@@ -166,10 +255,16 @@ class Front:
 
     async def _handle(self, key, reader, writer):
         self._tunnels += 1
+        self._port_tunnels[key] = self._port_tunnels.get(key, 0) + 1
         try:
             await self._serve(key, reader, writer)
         finally:
             self._tunnels -= 1
+            remaining = self._port_tunnels.get(key, 1) - 1
+            if remaining > 0:
+                self._port_tunnels[key] = remaining
+            else:
+                self._port_tunnels.pop(key, None)
             with contextlib.suppress(Exception):
                 writer.close()
 
@@ -184,12 +279,12 @@ class Front:
         if len(head) > self.limits.max_header:
             await self._respond(writer, b"431 Request Header Fields Too Large")
             return
-        if not self.credential.accepts(head):
-            await self._respond(
-                writer,
-                b"407 Proxy Authentication Required",
-                extra=b'Proxy-Authenticate: Basic realm="relayd"\r\n',
-            )
+        credential = self._creds.get(key)
+        if credential is None:
+            await self._reject(key, writer, reason="no credential for this port")
+            return
+        if not credential.accepts(head):
+            await self._reject(key, writer, reason="bad credential")
             return
 
         first, _, rest = head.partition(b"\r\n")
@@ -291,6 +386,48 @@ class Front:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _reject(self, key, writer, *, reason):
+        """Count, log (rate limited) and challenge a refused CONNECT."""
+        peer = writer.get_extra_info("peername") or ("?", 0)
+        address = peer[0] if peer else "?"
+        now = time.monotonic()
+        count, started = self._fails.get(address, (0, now))
+        if now - started > self.limits.auth_fail_window:
+            count, started = 0, now
+        self._fails[address] = (count + 1, started)
+        self.rejected += 1
+        if now - self._reject_log.get(address, 0.0) >= 5.0:
+            self._reject_log[address] = now
+            LOG.warning(
+                "%s from %s on port %s (%d refused since start)",
+                reason,
+                address,
+                key[1],
+                self.rejected,
+            )
+        if self._over_budget(writer):
+            # Stop answering a source that is guessing: every response is a
+            # free oracle. The caller closes the connection.
+            return None
+        return self._respond(
+            writer,
+            b"407 Proxy Authentication Required",
+            extra=b'Proxy-Authenticate: Basic realm="relayd"\r\n',
+        )
+
+    def _over_budget(self, writer):
+        """True when this source has burned its auth-failure budget."""
+        peer = writer.get_extra_info("peername") or ("?", 0)
+        address = peer[0] if peer else "?"
+        entry = self._fails.get(address)
+        if entry is None:
+            return False
+        count, started = entry
+        if time.monotonic() - started > self.limits.auth_fail_window:
+            self._fails.pop(address, None)
+            return False
+        return count >= self.limits.auth_fail_limit
 
     def _tune(self, writer):
         with contextlib.suppress(Exception):

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 
+from relayd import AUTHOR, VERSION
 from relayd.control import DEFAULT_TIMEOUT, LONG_TIMEOUT, ControlClient, default_socket
 from relayd.errors import ControlError, RelayError
 from relayd.files import write_atomic
@@ -74,13 +75,19 @@ def cmd_status(args):
         return 0
     engine = data["engine"]
     front = data["front"]
-    print(f"relayd {data['version']}  up {data['uptime_s']}s")
+    print(f"relayd {data['version']} by {AUTHOR}  up {data['uptime_s']}s")
     print(f"  root      {data['root']}")
     print(f"  engine    {'running' if engine['running'] else 'stopped'} "
           f"({engine['outbounds']} outbounds, api :{engine['api_port']})")
-    print(f"  front     {len(front['ports'])} listeners on {front['bind_ip']}, "
-          f"{front['tunnels']} tunnels, auth {'on' if front['authenticated'] else 'OFF'}")
+    print(
+        f"  front     {len(front['ports'])} listeners on {front['bind_ip']}, "
+        f"{front['tunnels']} tunnels, secrets "
+        f"{'per port' if front['authenticated'] else 'MISSING'}"
+        + (f", {data['rejected']} refused" if data.get("rejected") else "")
+    )
     print(f"  inventory {data['nodes']} nodes, {data['slots']} slots")
+    if data.get("username"):
+        print(f"  user      {data['username']}")
     if data.get("public_host"):
         print(f"  public    {data['public_host']}")
     if data.get("recent_swaps"):
@@ -262,8 +269,86 @@ def cmd_settings(args):
     return 0
 
 
+def cmd_cred(args):
+    client_ = client(args)
+    if args.action == "list":
+        data = client_.call("cred.list")
+        if args.json:
+            print(json.dumps(data, indent=2))
+            return 0
+        print(f"user {data['username']}")
+        if data.get("legacy_grace_s"):
+            print(f"legacy shared secret still accepted for {data['legacy_grace_s']}s")
+        print(
+            table(
+                [
+                    (
+                        row["port"],
+                        "set" if row["configured"] else "MISSING",
+                        "-" if row["age_s"] is None else f"{row['age_s']}s",
+                        f"{row['grace_s']}s" if row["grace_s"] else "",
+                    )
+                    for row in data["ports"]
+                ],
+                ["port", "secret", "age", "old valid"],
+            )
+        )
+        return 0
+    if args.action == "rotate":
+        targets = {"all_ports": True} if args.all else {"port": args.port}
+        if not args.all and not args.port:
+            print("give a port, or --all", file=sys.stderr)
+            return 2
+        result = client_.call("cred.rotate", grace=args.grace, **targets)
+    else:
+        result = client_.call("cred.set", port=args.port, password=args.password, grace=args.grace)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"rotated {', '.join(str(port) for port in result['rotated'])}")
+    print(f"the previous secret stays valid for {result['grace_s']}s")
+    for line in result.get("lines") or []:
+        print(f"  {line}")
+    if not result.get("lines"):
+        print("  (set public_host to see the new lines)")
+    return 0
+
+
+def cmd_live(args):
+    data = client(args).call("live")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    if not data.get("available"):
+        print("engine is not running")
+        return 1
+    if not data["connections"]:
+        print("no active tunnels")
+        return 0
+    print(
+        table(
+            [
+                (
+                    row["port"] if row["port"] is not None else "?",
+                    row["node"],
+                    row["host"] or row["destination"],
+                    row["upload"],
+                    row["download"],
+                )
+                for row in data["connections"]
+            ],
+            ["port", "node", "destination", "up", "down"],
+        )
+    )
+    print(
+        f"totals: up {data['upload'] / 1048576:.1f} MB, "
+        f"down {data['download'] / 1048576:.1f} MB"
+    )
+    return 0
+
+
 def cmd_export(args):
-    text = client(args).call("export", host=args.host)
+    text = client(args).call("export", host=args.host, port=args.port)
     if args.file:
         write_atomic(Path(args.file), text)
         print(f"wrote {len(text.splitlines())} proxy lines to {args.file}")
@@ -316,6 +401,11 @@ def build_parser():
     )
     parser.add_argument("--socket", default=None, help="control socket path")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="line menu instead of the full-screen one (bare `relayctl` only)",
+    )
     parser.set_defaults(handler=cmd_status)
 
     sub = parser.add_subparsers(dest="command")
@@ -382,6 +472,28 @@ def build_parser():
     slot_swap.add_argument("--force", action="store_true")
     slot_swap.set_defaults(handler=cmd_slot_swap)
 
+    live = sub.add_parser("live", help="active tunnels, as the engine sees them")
+    live.add_argument("--json", action="store_true")
+    live.set_defaults(handler=cmd_live)
+
+    cred = sub.add_parser("cred", help="per-port proxy secrets")
+    cred_sub = cred.add_subparsers(dest="action", required=True)
+    cred_list = cred_sub.add_parser("list", help="port, age, rotation state; never the secret")
+    cred_list.add_argument("--json", action="store_true")
+    cred_list.set_defaults(handler=cmd_cred, grace=None, port=None, all=False, password=None)
+    cred_rotate = cred_sub.add_parser("rotate", help="new secret for one port or all")
+    cred_rotate.add_argument("port", nargs="?", type=int, default=None)
+    cred_rotate.add_argument("--all", action="store_true")
+    cred_rotate.add_argument("--grace", type=int, default=None, help="seconds the old one stays valid")
+    cred_rotate.add_argument("--json", action="store_true")
+    cred_rotate.set_defaults(handler=cmd_cred, password=None)
+    cred_set = cred_sub.add_parser("set", help="set an explicit secret")
+    cred_set.add_argument("port", type=int)
+    cred_set.add_argument("--password", required=True)
+    cred_set.add_argument("--grace", type=int, default=None)
+    cred_set.add_argument("--json", action="store_true")
+    cred_set.set_defaults(handler=cmd_cred, all=False)
+
     test = sub.add_parser("test", help="probe every assigned port")
     test.add_argument("port", nargs="*", type=int)
     test.add_argument("--chain", action="store_true", help="full path through the public port")
@@ -398,6 +510,7 @@ def build_parser():
 
     export = sub.add_parser("export", help="print host:port:user:pass lines")
     export.add_argument("--host", default=None)
+    export.add_argument("--port", type=int, default=None, help="only this port")
     export.add_argument("--file", default=None)
     export.set_defaults(handler=cmd_export)
 
@@ -430,6 +543,10 @@ def cmd_menu(args):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("--version", "-V"):
+        print(f"relayd {VERSION} by {AUTHOR}")
+        return 0
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command is None:

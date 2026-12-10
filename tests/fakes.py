@@ -129,7 +129,7 @@ class FakeSocks:
 class FakeProxy:
     """An authenticated HTTP CONNECT proxy in front of the origin."""
 
-    def __init__(self, target_port, *, user="keycash", password="secret"):
+    def __init__(self, target_port, *, user="relayd", password="secret"):
         self.target_port = target_port
         self.user = user
         self.password = password

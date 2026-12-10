@@ -1,11 +1,14 @@
 # relayd
 
-Multi-port HTTP CONNECT relay in front of one sing-box engine. Public port in,
-one upstream out, and the mapping changes without touching the app that uses it.
+**by xnote12**
 
-Built for a Keycash pool that needs 25 stable `host:port:user:pass` proxies, but
-nothing in it mentions Keycash except two defaults (the health-check URL and the
-two page markers). Any HTTP CONNECT client works.
+Multi-port HTTP CONNECT relay in front of one sing-box engine. Public port in,
+one upstream out, and the mapping changes without touching the client that uses
+it.
+
+Any HTTP CONNECT client works: the only contract is `host:port:user:pass`, one
+row per port, which is what proxy pools already speak. Each public port carries
+its own random secret, so a leaked row is worth exactly one port.
 
 ## What it does
 
@@ -37,11 +40,13 @@ On Termux against the real 109-node inventory (12 Shadowsocks + 97 Reality):
 
 | Check | Result |
 | --- | --- |
-| Full public path, all 25 ports | 25/25 HTTP 200 with the expected page, no challenge |
+| Full public path, all 25 ports | 25/25 HTTP 204 through the whole chain |
+| Per-port isolation | own secret 200, another port's secret 407, no secret 407 |
+| Rotation | new secret live immediately, old one valid for the grace window |
 | Hot swap while traffic flows | 27-32 ms, 32 requests sampled, 0 failures, same engine pid |
 | Engine memory, 109 outbounds + 100 selectors + 100 inbounds | 59.5 MB |
 | Cold boot of 100 listeners | ~100 ms |
-| Unit tests | 142 |
+| Unit tests | 203 |
 
 Two behaviours that shaped the design were verified against sing-box 1.14.8:
 
@@ -130,7 +135,12 @@ script header.
 | `relayctl slot swap <port> <node> [--force]` | move a port, hot |
 | `relayctl slot rm <port>` | free a port |
 | `relayctl test [--chain]` | probe every port; `--chain` uses the public path |
-| `relayctl export [--file F]` | `host:port:user:pass` lines |
+| `relayctl export [--file F] [--port P]` | `host:port:user:pass` lines, all or one |
+| `relayctl cred list` | per-port secret age; never prints a secret |
+| `relayctl cred rotate <port>\|--all [--grace S]` | new secret, hot, old one valid S seconds |
+| `relayctl cred set <port> --password S` | pin an explicit secret on one port |
+| `relayctl live` | tunnels open right now, mapped to their port |
+| `relayctl --plain` | line menu instead of the full-screen one |
 | `relayctl firewall [--per-port]` | range rule for ufw + cloud firewall |
 | `relayctl settings get\|set k=v` | tunables, with `restart_required` reported |
 | `relayctl bootstrap --nodes F` | import the inventory, probe, assign |
@@ -142,6 +152,7 @@ script header.
 | Path | Mode | Written by |
 | --- | --- | --- |
 | `/etc/relayd/nodes.json` | 0600 | registry only, deduped by fingerprint |
+| `/etc/relayd/credentials.json` | 0600 | daemon; one random secret per port |
 | `/etc/relayd/state.json` | 0600 | daemon only, atomic replace under flock |
 | `/etc/relayd/stats.json` | 0600 | daemon, flushed per probe round |
 | `/etc/relayd/engine.json` | 0600 | daemon, rendered config |
@@ -160,6 +171,7 @@ every URI. None of them belong in git.
 src/relayd/
   nodes.py        URI parsing, fingerprints, registry, imports
   state.py        settings, slots, stats, atomic stores
+  credentials.py  per-port secrets, rotation, grace, legacy adoption
   slots.py        assignment policy, scoring, promotion
   net.py          SOCKS5 dialler, minimal HTTP client
   front.py        CONNECT listener, auth, pump, per-port bind isolation
@@ -168,13 +180,13 @@ src/relayd/
   service.py      ownership of inventory, engine, front, monitor
   control.py      unix-socket protocol, client and server
   __main__.py     daemon entrypoint
-src/relayctl/     CLI and menu
+src/relayctl/     CLI, full-screen menu (tui.py) and its pure render helpers
 install.sh        the installer: preflight, packages, engine, unit, gate
 scripts/merge_seeds.py  one inventory from panel and ss lists
 scripts/verify.py acceptance check
 seeds/            inventory.json lives here (gitignored), ships in the upload
 deploy/           unit, cutover, examples
-tests/            142 unit tests + fakes (no network required)
+tests/            203 unit tests + fakes (no network required)
 ```
 
 ## Design notes
@@ -187,6 +199,13 @@ tests/            142 unit tests + fakes (no network required)
   needed on the server.
 - **Single writer per file.** `SlotTable` is the only thing that changes
   assignments; `StateStore` the only thing that writes `state.json`.
+- **Credentials are per port.** One shared password means a single leaked line
+  exposes the whole pool, and the port range is trivially enumerable. Each port
+  gets its own 32-character secret, so a leak costs one port. Rotation is hot
+  (a dictionary swap, no rebind) and the previous secret stays valid for a grace
+  window so a running client survives while its row is replaced. A public bind
+  without a secret is refused outright — there is no code path that serves an
+  open relay.
 - **Bounded resources.** Global and per-port tunnel caps, 64 KiB reads, 256 KiB
   write buffers, idle timeout, and two tasks per tunnel cancelled in `finally`.
 - **Failure isolation.** One bad upstream affects one port; one occupied port

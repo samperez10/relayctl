@@ -10,8 +10,8 @@ from relayd.net import fetch_via_proxy, fetch_via_socks, split_url, socks_connec
 class UrlTests(unittest.TestCase):
     def test_split_url(self):
         self.assertEqual(
-            split_url("https://keycashv2.pro/?c=login"),
-            ("keycashv2.pro", 443, "/?c=login", True),
+            split_url("https://example.com/login?next=1"),
+            ("example.com", 443, "/login?next=1", True),
         )
         self.assertEqual(
             split_url("http://example.com:8080/path"),
@@ -59,7 +59,7 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         response = await fetch_via_proxy(
             self.proxy.port,
             "http://example.com/page",
-            user="keycash",
+            user="relayd",
             password="secret",
             timeout=5,
         )
@@ -72,7 +72,7 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
             await fetch_via_proxy(
                 self.proxy.port,
                 "http://example.com/",
-                user="keycash",
+                user="relayd",
                 password="wrong",
                 timeout=5,
             )
