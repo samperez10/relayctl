@@ -131,6 +131,22 @@ relayctl nodes --tier premium        # ranked inventory with scores
 
 `relayctl` with no arguments opens the numbered menu over the same operations.
 
+## What restarts on its own
+
+| Failure | Recovery |
+| --- | --- |
+| daemon exits or crashes | systemd restarts it after 3 s, forever |
+| box reboots | `systemctl enable relayd` starts it before login |
+| sing-box dies | in-daemon watchdog notices within 10 s, re-applies the config |
+| one public port is occupied at start | that port logs an error, the other 24 serve; `ports` shows `bound:false` |
+| an upstream stops answering | probes quarantine it and promote the best same-tier standby |
+| a new upstream is added | one config apply, ~100 ms engine restart, front drained and retried |
+
+The watchdog is what takes a broken relay from "every port answers 502 until
+someone notices" to "back within ten seconds". Measured by killing the engine
+under traffic: 3.8 s to a 200 on the same port, new engine pid, 25 listeners
+still bound, same daemon pid.
+
 ## What still needs a restart
 
 Only a brand-new upstream does: sing-box has no config reload (`PUT /configs`

@@ -2,6 +2,9 @@
 Description=relayd HTTP CONNECT relay (single sing-box engine)
 After=network-online.target
 Wants=network-online.target
+# Never give up restarting: a cleared cause must always bring the relay back.
+StartLimitIntervalSec=0
+StartLimitBurst=0
 
 [Service]
 Type=simple

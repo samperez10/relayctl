@@ -26,6 +26,8 @@ from .state import Settings, State, StateStore, StatsStore
 
 LOG = logging.getLogger("relayd")
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+WATCHDOG_INTERVAL = 10.0
+WATCHDOG_MAX = 60.0
 
 
 class Service:
@@ -46,6 +48,8 @@ class Service:
         self._engine_ids = set()
         self._lock = asyncio.Lock()
         self._monitor = None
+        self._watchdog = None
+        self._restarting = False
         self._started = 0.0
         self._last_chain = 0.0
         self._swaps = []
@@ -78,6 +82,7 @@ class Service:
         await self._apply_engine(initial=True)
         self._started = time.time()
         self._monitor = asyncio.create_task(self._monitor_loop(), name="relayd-monitor")
+        self._watchdog = asyncio.create_task(self._watchdog_loop(), name="relayd-watchdog")
         LOG.warning(
             "relayd %s: %d slots, %d nodes in the engine, engine api :%d",
             VERSION,
@@ -88,11 +93,14 @@ class Service:
         return self
 
     async def stop(self):
-        monitor, self._monitor = self._monitor, None
-        if monitor is not None:
-            monitor.cancel()
+        for attribute in ("_watchdog", "_monitor"):
+            task = getattr(self, attribute)
+            setattr(self, attribute, None)
+            if task is None:
+                continue
+            task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await monitor
+                await task
         if self.front is not None:
             await self.front.drain(2.0)
         if self.engine is not None:
@@ -643,6 +651,43 @@ class Service:
 
     # -- monitor ------------------------------------------------------------
 
+    async def _engine_guard(self):
+        """Restart the engine if its process died. True when a restart was done."""
+        engine = self.engine
+        if engine is None or engine.running or self._restarting:
+            return False
+        self._restarting = True
+        try:
+            LOG.error(
+                "engine process is not running; restarting it from %s",
+                engine.config_path,
+            )
+            await self._apply_engine()
+        finally:
+            self._restarting = False
+        LOG.warning("engine restarted (%d outbounds)", len(self._engine_ids))
+        return True
+
+    async def _watchdog_loop(self):
+        """Supervise the engine between probe rounds.
+
+        systemd restarts this daemon, but nothing else would restart the engine,
+        so a sing-box crash would leave every port answering 502 until someone
+        noticed. This closes that gap: check every 10 s, back off to 60 s while
+        restarts keep failing.
+        """
+        delay = WATCHDOG_INTERVAL
+        while True:
+            await asyncio.sleep(delay)
+            try:
+                await self._engine_guard()
+                delay = WATCHDOG_INTERVAL
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001  (supervision must never kill the daemon)
+                LOG.exception("engine restart failed; retrying in %ss", int(delay))
+                delay = min(delay * 2, WATCHDOG_MAX)
+
     async def _monitor_loop(self):
         await asyncio.sleep(random.uniform(1.0, 3.0))
         while True:
@@ -656,6 +701,7 @@ class Service:
 
     async def _round(self):
         self._rounds += 1
+        await self._engine_guard()
         slots = self.table.slots()
         if not slots:
             return

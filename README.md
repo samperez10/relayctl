@@ -41,7 +41,7 @@ On Termux against the real 109-node inventory (12 Shadowsocks + 97 Reality):
 | Hot swap while traffic flows | 27-32 ms, 32 requests sampled, 0 failures, same engine pid |
 | Engine memory, 109 outbounds + 100 selectors + 100 inbounds | 59.5 MB |
 | Cold boot of 100 listeners | ~100 ms |
-| Unit tests | 101 |
+| Unit tests | 107 |
 
 Two behaviours that shaped the design were verified against sing-box 1.14.8:
 
@@ -157,7 +157,7 @@ src/relayd/
 src/relayctl/     CLI and menu
 scripts/verify.py acceptance check
 deploy/           unit, setup, cutover, examples
-tests/            101 unit tests + fakes (no network required)
+tests/            107 unit tests + fakes (no network required)
 ```
 
 ## Design notes
@@ -174,3 +174,12 @@ tests/            101 unit tests + fakes (no network required)
   write buffers, idle timeout, and two tasks per tunnel cancelled in `finally`.
 - **Failure isolation.** One bad upstream affects one port; one occupied port
   affects one listener; one failed probe never stops the daemon.
+- **Persistence.** systemd starts relayd at boot and restarts it after any exit
+  (`Restart=always`, `RestartSec=3`, `StartLimitIntervalSec=0`, so a cleared
+  cause always recovers). Inside the daemon a watchdog checks the engine every
+  10 s and re-applies the config if sing-box died, backing off to 60 s while
+  restarts keep failing.
+
+  Verified by SIGKILLing the engine under live traffic: port 4013 answered 200
+  again after 3.8 s, the engine pid changed, all 25 listeners were still bound,
+  and the daemon pid did not change.
