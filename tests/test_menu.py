@@ -35,8 +35,10 @@ PORT_ROW = {
 
 class StatusTests(unittest.TestCase):
     def test_line_names_the_version_and_the_author(self):
+        from relayd import VERSION
+
         line = render.status_line({"slots": 25, "nodes": 112, "engine": {"running": True}})
-        self.assertIn("relayd 0.2.0", line)
+        self.assertIn(f"relayd {VERSION}", line)
         self.assertIn("by xnote12", line)
         self.assertIn("engine up", line)
 
@@ -277,13 +279,15 @@ class PlainTests(unittest.TestCase):
         return FakeClient()
 
     def test_header_is_printed_once_and_commands_work(self):
+        from relayd import VERSION
+
         output = io.StringIO()
         with mock.patch("builtins.input", side_effect=["ports", "?", "nope", "q"]):
             with redirect_stdout(output):
                 code = menu.run_plain(self.client())
         text = output.getvalue()
         self.assertEqual(code, 0)
-        self.assertEqual(text.count("relayd 0.2.0"), 1)
+        self.assertEqual(text.count(f"relayd {VERSION}"), 1)
         self.assertIn("4013", text)
         self.assertIn("unknown command", text)
         self.assertIn("q          quit", text)

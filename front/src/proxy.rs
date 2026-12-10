@@ -861,8 +861,6 @@ fn tune_socket(stream: &TcpStream) {
         let keepalive = TcpKeepalive::new()
             .with_time(Duration::from_secs(60))
             .with_interval(Duration::from_secs(15));
-        #[cfg(target_os = "linux")]
-        let keepalive = keepalive.with_retries(4);
         let _ = sock.set_tcp_keepalive(&keepalive);
     }
 }
