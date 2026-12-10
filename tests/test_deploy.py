@@ -103,6 +103,19 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("tcp_congestion_control=bbr", self.text)
         self.assertIn("relayd-front", self.text)
 
+    def test_read_password_succeeds_under_set_e_when_env_missing(self):
+        script = (
+            "set -euo pipefail; "
+            "ENV_FILE=/nonexistent/relayd.env; "
+            "source <(sed -n '/^read_password()/,/^}/p' install.sh); "
+            'val="$(read_password)"; '
+            '[ -z "$val" ]'
+        )
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=ROOT, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_it_freezes_the_legacy_forwarder_out_of_the_way(self):
         self.assertIn("--keep-legacy", self.text)
         self.assertIn("systemctl stop keycash-forwarder", self.text)

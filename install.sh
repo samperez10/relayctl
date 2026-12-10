@@ -175,7 +175,9 @@ ask_secret() {
 }
 
 read_password() {
-  [ -f "$ENV_FILE" ] && sed -n 's/^RELAYD_PASSWORD=//p' "$ENV_FILE" | head -1
+  if [ -f "$ENV_FILE" ]; then
+    sed -n 's/^RELAYD_PASSWORD=//p' "$ENV_FILE" | sed -n '1p'
+  fi
 }
 
 find_binary() {
@@ -518,7 +520,7 @@ elif [ ! -x "$SINGBOX" ]; then
   rm -rf "$TMP"
   trap - EXIT
 fi
-note "$("$SINGBOX" version | head -1)"
+note "$("$SINGBOX" version | sed -n '1p')"
 
 say "interface & front"
 install_rust_binaries
@@ -537,7 +539,7 @@ note "installed /usr/local/bin/relayctl"
 # --------------------------------------------------------------------------- #
 
 say "credentials"
-SAVED_PASSWORD="$(read_password)"
+SAVED_PASSWORD="$(read_password || true)"
 DEFAULT_USER="${RELAYD_USER:-${EXISTING_USER:-relayd}}"
 USER_NAME="$DEFAULT_USER"
 
@@ -623,7 +625,9 @@ else
   note "seed staged to $SEEDS_DIR/inventory.json"
   say "bootstrap"
   ARGS=(--nodes "$SEEDS_DIR/inventory.json" --reality "$REALITY")
-  [ -n "$ALLOW_FROM" ] && ARGS+=(--allow-from "$ALLOW_FROM")
+  if [ -n "$ALLOW_FROM" ]; then
+    ARGS+=(--allow-from "$ALLOW_FROM")
+  fi
   ARGS+=(--public-host "$PUBLIC_HOST")
   relayctl bootstrap "${ARGS[@]}" || die "bootstrap failed; see the message above"
   if [ "$KEEP_SEED" = 0 ]; then
@@ -655,7 +659,7 @@ say "proxy lines"
 if [ "$PRINT_LINES" = 1 ]; then
   relayctl export
 else
-  COUNT="$(relayctl export | wc -l | tr -d '[:space:]')"
+  COUNT="$(relayctl export 2>/dev/null | wc -l | tr -d '[:space:]' || echo 0)"
   note "$COUNT proxy lines ready (run \`relayctl export\` or \`relayctl export --file /root/proxies.txt\` to retrieve)"
 fi
 
