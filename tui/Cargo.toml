@@ -1,0 +1,22 @@
+[package]
+name = "relayd-tui"
+version = "0.2.0"
+edition = "2021"
+authors = ["xnote12"]
+description = "Full-screen menu for relayd: ports, nodes, secrets, live tunnels"
+
+[[bin]]
+name = "relayd-tui"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

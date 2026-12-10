@@ -1,0 +1,22 @@
+ relayd 0.2.0 by xnote12 · 25 ports · 112 nodes · engine up
+
+ relayd › ports         every public port, its upstream and its health
+  PORT  NODE                         EXIT             LAT     STATE
+  ────────────────────────────────────────────────────────────────────
+▸ 4001  ss-amsterdam-ii              108.181.59.57    268ms   ● up
+  4002  ss-ashburn-ii                108.181.133.97   305ms   ● up
+  4013  vl-139-99-202-40             139.99.202.40    196ms   ● up
+  4025  vl-146-59-83-117             146.59.83.117    318ms   ● up
+
+  ⏎ open  a add  m move  d remove  p pin  c path  y show
+
+
+
+
+
+
+
+
+
+
+

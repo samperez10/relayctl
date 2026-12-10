@@ -1,19 +1,23 @@
 """``relayctl`` with no arguments: a menu over the same operations.
 
-Two front-ends, one set of calls:
+Three behaviours, one set of calls:
 
-* a terminal gets :mod:`relayctl.tui`, which keeps a fixed header and a
-  selected row instead of reprinting the menu after every keystroke;
-* anything else (a pipe, ``ssh host 'relayctl'``, cron) gets one status line and
-  a hint, because a menu without a terminal is how scripts hang.
+* on a terminal, this process is replaced by ``relayd-tui`` (Rust), which owns
+  the screen: fixed header, selected row, palette, no reprint per keystroke;
+* if that binary is not installed, the line REPL below runs instead, so a fresh
+  host still has a menu;
+* without a terminal (a pipe, ``ssh host 'relayctl'``, cron) it prints one
+  status line and exits, because a menu that waits for input is how scripts hang.
 
-``--plain`` forces a line REPL for people who prefer scrollback. Destructive
-operations stay in the verbs: a menu that removes a port from a stray keypress
-is worse than one that says which command to type.
+``--plain`` forces the line REPL. Destructive operations live in the verbs:
+a menu that removes a port from a stray keypress is worse than one that says
+which command to type.
 """
 
 from __future__ import annotations
 
+import os
+import shutil
 import sys
 
 from relayd.control import ControlClient, default_socket
@@ -183,10 +187,34 @@ def run_plain(client):
             print(f" {exc}")
 
 
+def _tty():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _launch_tui(args):
+    """Replace this process with relayd-tui when it is installed.
+
+    ``execv`` is deliberate: one terminal, one owner. If the binary is missing or
+    refuses to start, the caller falls back to the line menu.
+    """
+    binary = shutil.which("relayd-tui")
+    if not binary:
+        return False
+    argv = [binary]
+    socket = getattr(args, "socket", None)
+    if socket:
+        argv.extend(["--socket", str(socket)])
+    try:
+        os.execv(binary, argv)
+    except OSError:
+        return False
+    return True
+
+
 def run(args=None):
     client = ControlClient(getattr(args, "socket", None) or default_socket())
     plain = bool(getattr(args, "plain", False))
-    if plain or not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if plain or not _tty():
         if plain:
             return run_plain(client)
         status = _status(client)
@@ -195,6 +223,7 @@ def run(args=None):
         print(render.status_line(status, width=_width()))
         print(" no terminal here; use `relayctl <verb>` or `relayctl --plain`")
         return 0
-    from . import tui
-
-    return tui.run(client, socket_path=getattr(args, "socket", None))
+    if _launch_tui(args):
+        return 0
+    print("relayd-tui is not installed; using the line menu (relayctl --plain)")
+    return run_plain(client)

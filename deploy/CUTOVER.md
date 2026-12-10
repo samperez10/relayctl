@@ -18,7 +18,20 @@ python3 scripts/merge_seeds.py --ss ss_embedded.json --panel panel.json \
 Expect a line per section, then a total. Duplicates are dropped by connection
 fingerprint, so merging twice changes nothing.
 
-## 2. Upload the folder
+## 2. Upload the folder, with the menu binary in it
+
+The UI ships as a static binary. The repository is private, so this download is
+authenticated and happens **on the repository host**, never on the droplet:
+
+```sh
+mkdir -p tui/bin
+gh release download "$(cat deploy/tui.version | sed 's/^/v/')" -R samperez10/relayctl \
+  -p 'relayd-tui-x86_64-unknown-linux-musl' -O tui/bin/relayd-tui
+gh release download "$(cat deploy/tui.version | sed 's/^/v/')" -R samperez10/relayctl \
+  -p 'tui.sha256' -O deploy/tui.sha256
+```
+
+Then upload once:
 
 ```sh
 tar czf relayd.tgz relayd
@@ -26,9 +39,12 @@ scp relayd.tgz root@<host>:/root/
 ssh root@<host> 'cd /root && tar xzf relayd.tgz'
 ```
 
-The archive carries `seeds/inventory.json`, which is gitignored on purpose: it
-holds live Shadowsocks passwords and Reality keys. Delete the tarball once the
-install passes.
+The archive carries `seeds/inventory.json` and `tui/bin/relayd-tui`, both
+gitignored on purpose: the seed holds live Shadowsocks passwords and Reality
+keys. Delete the tarball once the install passes.
+
+No binary yet? Skip this step: `install.sh` still succeeds and `relayctl
+--plain` is the menu until you add it.
 
 ## 3. Check, then install
 
@@ -63,9 +79,11 @@ What it does, in order:
    valid for `auth_grace` (900 s) while the rows are replaced.
 6. unit installed, `keycash-forwarder` stopped and disabled if it holds the ports
 7. daemon started, socket waited for, journal printed if it dies
-8. inventory copied to `/etc/relayd/seeds/inventory.json` and imported
-9. 12 Shadowsocks nodes assigned 4001-4012, 13 Reality nodes 4013-4025
-10. every port verified through the public path, then the lines are printed
+8. `tui/bin/relayd-tui` verified against `deploy/tui.sha256` and installed, or a
+   note that `relayctl --plain` is the menu
+9. inventory copied to `/etc/relayd/seeds/inventory.json` and imported
+10. 12 Shadowsocks nodes assigned 4001-4012, 13 Reality nodes 4013-4025
+11. every port verified through the public path, then the lines are printed
 
 It exits non-zero at the end if the verification gate failed, after printing the
 failing ports and the lines that do work.
@@ -124,12 +142,39 @@ relayctl slot rm 4026                # free a port
 relayctl nodes --tier premium        # ranked inventory with scores
 relayctl cred rotate 4013            # new secret for one port, hot
 relayctl live                        # tunnels open right now
-relayctl                              # full-screen menu over all of the above
+relayctl                              # full-screen menu (relayd-tui)
+relayctl --plain                      # line menu, same operations
 ```
 
 To change the inventory, rebuild `seeds/inventory.json`, re-upload, and run
 `bash install.sh` again: the import is deduplicated, existing assignments are
 kept, and only new nodes are probed.
+
+## The menu
+
+`relayctl` on a terminal hands the screen to `relayd-tui`:
+
+```
+ relayd 0.2.0 by xnote12 · 25 ports · 112 nodes · engine up · 3 tunnels
+
+ relayd › ports                          every public port, its upstream and its health
+  PORT  NODE                    EXIT             LAT     TIER       STATE     PATH   SESS
+  ──────────────────────────────────────────────────────────────────────────────────────
+▸ 4001  ss-amsterdam-ii         108.181.59.57    268ms   ss         ● up      pass   1
+  4013  vl-139-99-202-40        139.99.202.40    196ms   premium    ● up      pass   2
+
+  ss-amsterdam-ii · ss
+  exit 108.181.59.57 · path pass 968ms · engine port 4101 · 1 live
+  backups  vl-85-122-114-42  vl-149-33-13-11  vl-37-27-219-241
+```
+
+Keys: `1-9`/`tab` screens, `j k ↑ ↓` move, `g G` ends, `/` filter, `ctrl-p`
+palette, `a m d p` add/move/remove/pin a port, `c` full path, `r R` rotate one or
+all secrets, `y` show a row in full, `ctrl-r` refresh, `q` quit. `--ascii` for
+terminals without box drawing, `--no-color` for bad SSH clients.
+
+If the binary is missing, `relayctl` falls back to the line menu; scripts should
+always use the verbs.
 
 ## What restarts on its own
 

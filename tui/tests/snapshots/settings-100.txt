@@ -1,0 +1,22 @@
+ relayd 0.2.0 by xnote12 · 25 ports · 112 nodes · engine up · 3 tunnels · 2 refused · user relayd
+
+ relayd › settings                                                                          tunables
+▸ probe_interval        60
+  chain_interval        600
+  auth_grace            900
+  failures              2
+  auto_swap             true
+  public_host           159.223.150.182
+  bind_ip               0.0.0.0
+
+  ⏎ edit   1-9 screens  ? help  ctrl-p palette  q quit
+
+
+
+
+
+
+
+
+
+

@@ -274,6 +274,12 @@ else
   note "legacy: no keycash-forwarder running"
 fi
 
+if [ -f "$ROOT/tui/bin/relayd-tui" ]; then
+  note "interface: relayd-tui in this upload"
+else
+  note "interface: no TUI binary (relayctl --plain)"
+fi
+
 if [ -n "$BINARY_SRC" ]; then
   note "engine: $BINARY_SRC (given)"
 elif [ -x "$SINGBOX" ]; then
@@ -357,6 +363,26 @@ elif [ ! -x "$SINGBOX" ]; then
   rm -rf "$TMP"
 fi
 note "$("$SINGBOX" version | head -1)"
+
+say "interface"
+TUI_SRC="$ROOT/tui/bin/relayd-tui"
+if [ -f "$TUI_SRC" ]; then
+  expected=""
+  [ -f "$ROOT/deploy/tui.sha256" ] && expected="$(cut -d' ' -f1 "$ROOT/deploy/tui.sha256" | head -1)"
+  if [ -n "$expected" ]; then
+    actual="$(sha256sum "$TUI_SRC" | cut -d' ' -f1)"
+    [ "$expected" = "$actual" ] || die "tui/bin/relayd-tui does not match deploy/tui.sha256; re-download it"
+  fi
+  install -m 0755 "$TUI_SRC" /usr/local/bin/relayd-tui
+  if /usr/local/bin/relayd-tui --version >/dev/null 2>&1; then
+    note "installed /usr/local/bin/relayd-tui ($(/usr/local/bin/relayd-tui --version))"
+  else
+    rm -f /usr/local/bin/relayd-tui
+    note "the TUI binary does not run here; \`relayctl --plain\` is the menu"
+  fi
+else
+  note "no TUI binary in this upload; \`relayctl --plain\` is the menu"
+fi
 
 # --------------------------------------------------------------------------- #
 # Step 4 - code and command

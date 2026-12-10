@@ -46,7 +46,7 @@ On Termux against the real 109-node inventory (12 Shadowsocks + 97 Reality):
 | Hot swap while traffic flows | 27-32 ms, 32 requests sampled, 0 failures, same engine pid |
 | Engine memory, 109 outbounds + 100 selectors + 100 inbounds | 59.5 MB |
 | Cold boot of 100 listeners | ~100 ms |
-| Unit tests | 203 |
+| Unit tests | 213 Python, 35 Rust |
 
 Two behaviours that shaped the design were verified against sing-box 1.14.8:
 
@@ -97,6 +97,18 @@ python3 scripts/verify.py --socket /tmp/relayd/relayd.sock --password secret
 
 ## Production
 
+The TUI is a static binary built by CI. On the repository host, put it in the
+upload — the repo is private, so this download is authenticated and the droplet
+never needs a token:
+
+```sh
+gh release download v0.2.0 -R samperez10/relayctl \
+  -p 'relayd-tui-x86_64-unknown-linux-musl' -O tui/bin/relayd-tui
+gh release download v0.2.0 -R samperez10/relayctl -p 'tui.sha256' -O deploy/tui.sha256
+```
+
+Then upload once:
+
 ```sh
 tar czf relayd.tgz relayd
 scp relayd.tgz root@<host>:/root/
@@ -104,15 +116,15 @@ ssh root@<host> 'cd /root && tar xzf relayd.tgz && bash relayd/install.sh'
 ```
 
 No flags in the common case. `install.sh` finds `seeds/inventory.json`, detects
-the public IP, generates the proxy password once and keeps it on re-run, adds
-swap only below 900 MB of RAM, installs the unit, stops `keycash-forwarder` if
-it holds the ports, imports the inventory, assigns 12 Shadowsocks and 13 Reality
-ports, verifies all 25 through the public path, and prints the lines for the app.
+the public IP, adds swap only below 900 MB of RAM, installs the engine and the
+unit, stops `keycash-forwarder` if it holds the ports, imports the inventory,
+assigns 12 Shadowsocks and 13 Reality ports, verifies all 25 through the public
+path, and prints the lines for the app. It asks for the proxy username (default
+`relayd`); every port gets its own random secret. `--yes` skips the question,
+which is what happens anyway when there is no terminal.
 
-It asks for the proxy username (default `relayd`) and password before writing
-`/etc/relayd/relayd.env`: Enter keeps the stored password, or generates one.
-`--yes` skips both questions, which is what happens anyway when there is no
-terminal.
+If `tui/bin/relayd-tui` is absent or fails to run, the install still succeeds and
+`relayctl --plain` is the menu.
 
 `bash relayd/install.sh --check` prints exactly what it would do and changes
 nothing. `--allow-from`, `--reality N`, `--no-swap`, `--keep-legacy`,
@@ -123,7 +135,8 @@ script header.
 
 | Command | Purpose |
 | --- | --- |
-| `relayctl` | numbered menu over everything below |
+| `relayctl` | the full-screen menu (execs `relayd-tui`) |
+| `relayd-tui` | the menu on its own: `--ascii`, `--no-color`, `--snapshot` |
 | `relayctl status` | daemon, engine, listeners, recent swaps |
 | `relayctl ports` | port, upstream, exit IP, latency, chain state, health |
 | `relayctl nodes [--tier T]` | inventory with score, state, quarantine |
@@ -140,9 +153,10 @@ script header.
 | `relayctl cred rotate <port>\|--all [--grace S]` | new secret, hot, old one valid S seconds |
 | `relayctl cred set <port> --password S` | pin an explicit secret on one port |
 | `relayctl live` | tunnels open right now, mapped to their port |
-| `relayctl --plain` | line menu instead of the full-screen one |
+| `relayctl --plain` | line menu, for scrollback or a missing binary |
 | `relayctl firewall [--per-port]` | range rule for ufw + cloud firewall |
 | `relayctl settings get\|set k=v` | tunables, with `restart_required` reported |
+| `scripts/set_version.py X.Y.Z` | write one version to daemon, TUI and `deploy/tui.version` |
 | `relayctl bootstrap --nodes F` | import the inventory, probe, assign |
 | `scripts/merge_seeds.py` | one inventory from panel and ss lists |
 | `scripts/verify.py` | acceptance: full path, hot swap, memory |
@@ -159,7 +173,8 @@ script header.
 | `/etc/relayd/engine.log` | 0600 | sing-box stdout/stderr |
 | `/etc/relayd/seeds/inventory.json` | 0600 | `install.sh`, copied from the upload |
 | `/etc/relayd/relayd.env` | 0600 | `install.sh`, from the prompt; preserved on re-run |
-| `/run/relayd.sock` | 0600 | daemon, JSON lines for the CLI |
+| `/run/relayd.sock` | 0600 | daemon, JSON lines for the CLI and the TUI |
+| `/usr/local/bin/relayd-tui` | 0755 | `install.sh`, from the upload |
 
 `nodes.json` is the inventory (URIs, credentials by reference); `state.json` is
 the assignment table and settings; the split keeps a probe round from rewriting
@@ -180,13 +195,15 @@ src/relayd/
   service.py      ownership of inventory, engine, front, monitor
   control.py      unix-socket protocol, client and server
   __main__.py     daemon entrypoint
-src/relayctl/     CLI, full-screen menu (tui.py) and its pure render helpers
+src/relayctl/     CLI, line menu and the pure render helpers behind both
+tui/              the Rust menu: theme, screens, golden frames
 install.sh        the installer: preflight, packages, engine, unit, gate
 scripts/merge_seeds.py  one inventory from panel and ss lists
+scripts/set_version.py  one version across daemon, TUI and deploy
 scripts/verify.py acceptance check
 seeds/            inventory.json lives here (gitignored), ships in the upload
 deploy/           unit, cutover, examples
-tests/            203 unit tests + fakes (no network required)
+tests/            213 Python tests; tui/ adds 35 + golden frames
 ```
 
 ## Design notes
@@ -211,6 +228,11 @@ tests/            203 unit tests + fakes (no network required)
   that fixes it. A stale daemon used to answer `unknown operation 'cred.list'`,
   which read like a bug in the CLI. The header shows the daemon's version, not
   the client's, so an old process cannot look current.
+- **Two front-ends, one protocol.** `relayctl` is the scriptable surface and the
+  fallback; `relayd-tui` (Rust, ratatui) is what a person sees. The menu screen
+  state is painted from pure functions and pinned by golden frames at 70, 100 and
+  120 columns, so a layout change is reviewable as plain text instead of
+  "looks fine on my terminal".
 - **Bounded resources.** Global and per-port tunnel caps, 64 KiB reads, 256 KiB
   write buffers, idle timeout, and two tasks per tunnel cancelled in `finally`.
 - **Failure isolation.** One bad upstream affects one port; one occupied port

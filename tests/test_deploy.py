@@ -150,6 +150,54 @@ class CredentialPromptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class VersionTests(unittest.TestCase):
+    def test_one_version_everywhere(self):
+        import re
+        from relayd import VERSION
+
+        cargo = (ROOT / "tui" / "Cargo.toml").read_text()
+        match = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.MULTILINE)
+        self.assertIsNotNone(match, "Cargo.toml has no package version")
+        self.assertEqual(match.group(1), VERSION)
+        pinned = (ROOT / "deploy" / "tui.version").read_text().strip()
+        self.assertEqual(pinned, VERSION, "deploy/tui.version drifted")
+
+    def test_set_version_writes_all_three(self):
+        import importlib.util
+        from tempfile import TemporaryDirectory
+
+        spec = importlib.util.spec_from_file_location(
+            "set_version", ROOT / "scripts" / "set_version.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "src" / "relayd").mkdir(parents=True)
+            (root / "tui").mkdir()
+            (root / "src" / "relayd" / "__init__.py").write_text(
+                'VERSION = "0.1.0"\nAUTHOR = "xnote12"\n'
+            )
+            (root / "tui" / "Cargo.toml").write_text(
+                '[package]\nname = "relayd-tui"\nversion = "0.1.0"\n'
+            )
+            module.set_version(root, "9.9.9")
+            self.assertIn('VERSION = "9.9.9"', (root / "src" / "relayd" / "__init__.py").read_text())
+            self.assertIn('version = "9.9.9"', (root / "tui" / "Cargo.toml").read_text())
+            self.assertEqual((root / "deploy" / "tui.version").read_text().strip(), "9.9.9")
+
+    def test_set_version_refuses_a_non_semver(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "set_version_bad", ROOT / "scripts" / "set_version.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaises(SystemExit):
+            module.set_version(ROOT, "one.two")
+
+
 class RunbookTests(unittest.TestCase):
     def test_runbook_describes_the_installer_that_exists(self):
         text = RUNBOOK.read_text()

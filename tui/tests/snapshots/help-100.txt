@@ -1,0 +1,22 @@
+
+
+
+                     ┌ keys ──────────────────────────────────────────────────┐
+                     │  1-9 tab         switch screen                         │
+                     │  j k ↑ ↓         move                                  │
+                     │  g G             first, last                           │
+                     │  ctrl-d ctrl-u   page                                  │
+                     │  /               filter this screen                    │
+                     │  ctrl-p          palette of actions                    │
+                     │  enter           open the selected row                 │
+                     │  a m d p         ports: add, move, remove, pin         │
+                     │  c               check the full public path            │
+                     │  p P e x i       nodes: probe, all, toggle, remove, imp│
+                     │  r R             secrets: rotate one, rotate all       │
+                     │  y w             show a row, save the lines            │
+                     │  ctrl-r          refresh                               │
+                     │  q               quit                                  │
+                     └────────────────────────────────────────────────────────┘
+
+
+

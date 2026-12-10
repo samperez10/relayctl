@@ -1,0 +1,22 @@
+ relayd 0.2.0 by xnote12 · 25 ports · 112 nodes · engine up · 3 tunnels · 2 refused · user relayd
+
+ relayd › lines                                              host:port:user:pass rows for the client
+  4 rows · press y to show one in full
+  159.223.150.182:4001:relayd:V7xQpLm2Rt9Ks4Bd
+  159.223.150.182:4002:relayd:J2hLmPq8Nc3Vz7Rt
+  159.223.150.182:4013:relayd:D9kRzT4Wm6Yb1Ns
+  159.223.150.182:4025:relayd:Q3fHjL8Pv2Xc5Zt
+
+  y show  w save file   1-9 screens  ? help  ctrl-p palette  q quit
+
+
+
+
+
+
+
+
+
+
+
+

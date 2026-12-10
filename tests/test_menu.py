@@ -7,7 +7,7 @@ from unittest import mock
 
 import support  # noqa: F401
 
-from relayctl import menu, render, tui
+from relayctl import menu, render
 
 
 PORT_ROW = {
@@ -191,76 +191,67 @@ class SecretsTests(unittest.TestCase):
         self.assertIn("MISSING", block.body[0])
 
 
-class AppTests(unittest.TestCase):
-    """Navigation logic, without a terminal."""
+class LaunchTests(unittest.TestCase):
+    """Bare `relayctl` decides between the TUI, the line REPL and a hint."""
 
     def client(self):
         class FakeClient:
-            def __init__(self):
-                self.asked = []
-
             def call(self, op, **kwargs):
-                self.asked.append(op)
                 return {
-                    "status": {
-                        "slots": 1,
-                        "nodes": 2,
-                        "engine": {"running": True},
-                        "front": {"tunnels": 0},
-                    },
-                    "ports": [PORT_ROW],
-                    "nodes": [],
-                    "live": {"available": True, "connections": []},
-                    "cred.list": {"username": "relayd", "ports": []},
-                    "export": "host:4013:relayd:secret\n",
-                    "settings.get": {"probe_interval": 60},
-                    "firewall": {"rules": ["ufw allow ..."], "ports": [4013]},
-                }.get(op, {})
+                    "slots": 1,
+                    "nodes": 1,
+                    "version": "0.2.0",
+                    "engine": {"running": True},
+                    "front": {"tunnels": 0, "ports": [4013], "bind_ip": "0.0.0.0"},
+                    "username": "relayd",
+                }
 
         return FakeClient()
 
-    def test_digits_switch_screens_and_reset_selection(self):
-        app = tui.App(self.client())
-        app.refresh()
-        self.assertEqual(app.screen, "ports")
-        for number, name, _label, _description in tui.SCREENS:
-            app.selected = 4
-            app.on_key(ord(number))
-            self.assertEqual(app.screen, name)
-            self.assertEqual(app.selected, 0)
+    def test_a_terminal_execs_the_tui(self):
+        with mock.patch.object(menu, "_tty", return_value=True), mock.patch.object(
+            menu.shutil, "which", return_value="/usr/local/bin/relayd-tui"
+        ), mock.patch.object(menu.os, "execv") as execv:
+            self.assertEqual(menu.run(None), 0)
+        execv.assert_called_once_with("/usr/local/bin/relayd-tui", ["/usr/local/bin/relayd-tui"])
 
-    def test_q_quits_from_a_screen(self):
-        app = tui.App(self.client())
-        app.on_key(ord("q"))
-        self.assertFalse(app.running)
+    def test_the_socket_is_forwarded_to_the_tui(self):
+        args = mock.Mock(socket="/tmp/relayd.sock", plain=False)
+        with mock.patch.object(menu, "_tty", return_value=True), mock.patch.object(
+            menu.shutil, "which", return_value="/usr/local/bin/relayd-tui"
+        ), mock.patch.object(menu.os, "execv") as execv:
+            menu.run(args)
+        execv.assert_called_once_with(
+            "/usr/local/bin/relayd-tui",
+            ["/usr/local/bin/relayd-tui", "--socket", "/tmp/relayd.sock"],
+        )
 
-    def test_b_returns_from_detail(self):
-        app = tui.App(self.client())
-        app.refresh()
-        app.do_detail()
-        self.assertEqual(app.screen, "detail")
-        self.assertTrue(app.text)
-        app.on_key(ord("b"))
-        self.assertEqual(app.screen, "ports")
+    def test_a_missing_tui_falls_back_to_the_line_repl(self):
+        output = io.StringIO()
+        with mock.patch.object(menu, "_tty", return_value=True), mock.patch.object(
+            menu.shutil, "which", return_value=None
+        ), mock.patch.object(menu, "run_plain", return_value=7) as plain:
+            with redirect_stdout(output):
+                self.assertEqual(menu.run(None), 7)
+        plain.assert_called_once()
+        self.assertIn("not installed", output.getvalue())
 
-    def test_selection_clamps_at_the_ends(self):
-        app = tui.App(self.client())
-        app.refresh()
-        app.on_key(ord("j"))
-        self.assertEqual(app.selected, 0)
-        app.on_key(ord("k"))
-        self.assertEqual(app.selected, 0)
+    def test_an_exec_failure_falls_back_rather_than_dying(self):
+        with mock.patch.object(menu, "_tty", return_value=True), mock.patch.object(
+            menu.shutil, "which", return_value="/usr/local/bin/relayd-tui"
+        ), mock.patch.object(menu.os, "execv", side_effect=OSError("nope")), mock.patch.object(
+            menu, "run_plain", return_value=3
+        ), redirect_stdout(io.StringIO()):
+            self.assertEqual(menu.run(None), 3)
 
-    def test_current_row_matches_the_selection(self):
-        app = tui.App(self.client())
-        app.refresh()
-        self.assertEqual(app.current_row()["port"], 4013)
-
-    def test_help_screen_exists(self):
-        app = tui.App(self.client())
-        app.on_key(ord("?"))
-        self.assertEqual(app.screen, "help")
-        self.assertTrue(app.block.body)
+    def test_no_terminal_prints_one_line_and_exits(self):
+        output = io.StringIO()
+        with mock.patch.object(menu, "_tty", return_value=False), mock.patch.object(
+            menu, "ControlClient", return_value=self.client()
+        ), redirect_stdout(output):
+            self.assertEqual(menu.run(None), 0)
+        self.assertIn("no terminal here", output.getvalue())
+        self.assertIn("relayd 0.2.0", output.getvalue())
 
 
 class PlainTests(unittest.TestCase):

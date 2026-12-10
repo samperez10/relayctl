@@ -17,3 +17,6 @@ relayd.env
 # the upload; its contents never reach git.
 seeds/*.json
 !seeds/.gitkeep
+
+# The release binary is downloaded into the upload, never committed.
+tui/bin/
