@@ -96,6 +96,12 @@ Then follow `deploy/CUTOVER.md`. It includes the ordering that avoids a port
 collision with an existing forwarder, the verification gates, and a five-second
 rollback.
 
+On a host reporting 900 MB of RAM or less with no swap, `setup.sh` adds a 1 GB
+swapfile and sets `vm.swappiness=10` before the engine starts, so the config
+parse at boot cannot be OOM-killed. `--no-swap` skips it. Pass
+`RELAYD_PASSWORD=...` in the environment to pin the credential instead of
+generating one.
+
 ## Commands
 
 | Command | Purpose |

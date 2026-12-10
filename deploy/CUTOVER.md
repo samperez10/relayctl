@@ -26,6 +26,15 @@ This installs python3, sing-box, `/opt/relayd`, `/etc/relayd/relayd.env` (mode
 with an empty inventory. With zero slots it binds nothing, so it cannot collide
 with the old forwarder on 4001-4012.
 
+Two details of that step:
+
+- On a host reporting 900 MB of RAM or less with no swap, it adds a 1 GB
+  swapfile and sets `vm.swappiness=10` before the engine starts. `--no-swap`
+  skips it. A nominal 512 MB droplet reports ~507 MB, so it fires there and not
+  on a 1 GB one (~965 MB).
+- `RELAYD_PASSWORD=... bash deploy/setup.sh ...` pins the credential instead of
+  generating one, and a re-run keeps whatever `/etc/relayd/relayd.env` holds.
+
 Expected: `engine stopped (0 outbounds)`, `0 listeners`, and `relayd did not
 open its socket` must **not** appear.
 
