@@ -8,6 +8,7 @@ mod model;
 mod screens;
 mod snapshot;
 mod theme;
+mod ufw;
 mod worker;
 
 use app::App;

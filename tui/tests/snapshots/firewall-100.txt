@@ -1,8 +1,11 @@
  relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m
  1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
 ────────────────────────────────────────────────────────────────────────────────────────────────────
-▸ ufw allow from 35.94.50.168 to any port 4001:4100 proto tcp
-  cloud firewall: allow TCP 4001-4100 from 35.94.50.168
+  egress allowlist: 1/2 active · front enforced · ports 4001-4100
+▸ [✓]  35.94.50.168  aws-prod
+  [ ]  198.51.100.0/24  office-vpn  (paused)
+  ufw allow from 35.94.50.168 to any port 4001:4100 proto tcp comment 'relayd-allow'
+  # cloud firewall: allow TCP 4001-4100 from 35.94.50.168
 
 
 
@@ -15,8 +18,5 @@
 
 
 
-
-
-
-  applying this is privileged: run it yourself (press c to copy)
-  c copy rule  ⏎ show  R refresh   ? help  ctrl-p palette  q quit
+  changes auto-enforce in relayd-front and sync tagged ufw rules when run as root
+  a add  space toggle  d rm  e manage  c copy rule  R refresh   ? help  ctrl-p palette  q quit

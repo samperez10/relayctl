@@ -1,0 +1,22 @@
+ relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m
+ 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+
+
+            ┌ egress ip allowlist (1/2 active) ───────────────────────────────────────┐
+            │ ▸ [✓]  35.94.50.168          aws-prod                                   │
+            │   [ ]  198.51.100.0/24       office-vpn (paused)                        │
+            │─────────────────────────────────────────────────────────────────────────│
+            │  + IP / CIDR : press a to add an IP or CIDR                             │
+            │    Label     : optional note (e.g. aws-prod)                            │
+            │─────────────────────────────────────────────────────────────────────────│
+            │  space toggle   a add   d delete   esc close  (applies live)            │
+            └─────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+  a add  space toggle  d rm  e manage  c copy rule  R refresh   ? help  ctrl-p palette  q quit

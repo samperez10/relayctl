@@ -215,6 +215,110 @@ class RustFrontIntegrationTests(unittest.IsolatedAsyncioTestCase):
         front = await service._init_front()
         self.assertEqual(front.kind, "python")
 
+    async def test_rust_front_set_allowlist_rpc_and_loopback_bypass(self):
+        port = _free_port()
+        cred = Credential("relayd", ("pw",))
+        await self.front.bind("127.0.0.1", port, self.socks.port, cred)
+
+        # Enforce an allowlist that does not include loopback explicitly;
+        # loopback still passes so local `relayctl test --chain` keeps working.
+        self.front.set_allowlist(True, ["35.94.50.168"])
+        req = (
+            f"CONNECT 127.0.0.1:{self.echo.port} HTTP/1.1\r\n"
+            + _basic("relayd", "pw")
+            + "\r\n"
+        ).encode()
+        r, w, h = await self._connect_request(port, req)
+        w.close()
+        self.assertTrue(h.startswith(b"HTTP/1.1 200"), h)
+
+        # Invalid CIDR is rejected by relayd-front.
+        with self.assertRaises(FrontError):
+            self.front.set_allowlist(True, ["not-an-ip"])
+
+
+class AllowlistAndUfwSyncTests(unittest.TestCase):
+    def test_python_front_allowlist_enforcement_and_mapped_ipv6(self):
+        from relayd.front import Front
+
+        front = Front()
+        front.set_allowlist(True, ["35.94.50.168", "10.20.0.0/16"])
+        self.assertTrue(front._ip_allowed(("35.94.50.168", 50000)))
+        self.assertTrue(front._ip_allowed(("::ffff:35.94.50.168", 50000)))
+        self.assertTrue(front._ip_allowed(("10.20.3.4", 50000)))
+        self.assertTrue(front._ip_allowed(("127.0.0.1", 50000)))
+        self.assertFalse(front._ip_allowed(("35.94.50.169", 50000)))
+
+        # Enforced with empty list blocks non-loopback (all unchecked).
+        front.set_allowlist(True, [])
+        self.assertFalse(front._ip_allowed(("35.94.50.168", 50000)))
+        self.assertTrue(front._ip_allowed(("127.0.0.1", 50000)))
+
+        # Unenforced allows any peer.
+        front.set_allowlist(False, [])
+        self.assertTrue(front._ip_allowed(("35.94.50.169", 50000)))
+
+    def test_sync_ufw_only_touches_relayd_allow_rules_in_reverse_order(self):
+        from types import SimpleNamespace
+        from relayctl.firewall_sync import sync_ufw
+
+        sample = (
+            "Status: active\n\n"
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere\n"
+            "[ 2] 4001:4100/tcp              ALLOW IN    1.1.1.1                    # relayd-allow\n"
+            "[ 3] 4001:4100/tcp              ALLOW IN    2.2.2.2                    # manual\n"
+            "[ 4] 4001:4100/tcp              ALLOW IN    3.3.3.3                    # relayd-allow\n"
+            "[ 5] 4001:4100/tcp              ALLOW IN    35.94.50.168               # relayd-allow\n"
+        )
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[1:] == ["status", "numbered"]:
+                return SimpleNamespace(returncode=0, stdout=sample, stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        res = sync_ufw(
+            ["35.94.50.168", "198.51.100.0/24"],
+            4001,
+            4100,
+            runner=fake_run,
+            euid=0,
+            ufw_bin="/usr/sbin/ufw",
+        )
+        self.assertTrue(res.applied)
+        self.assertEqual(res.removed, 2)
+        self.assertEqual(res.added, 1)
+        # Rule 4 deleted before rule 2; SSH [1] and manual [3] never touched!
+        deletes = [c for c in calls if "delete" in c]
+        self.assertEqual(
+            deletes,
+            [
+                ["/usr/sbin/ufw", "--force", "delete", "4"],
+                ["/usr/sbin/ufw", "--force", "delete", "2"],
+            ],
+        )
+        adds = [c for c in calls if "allow" in c]
+        self.assertEqual(
+            adds,
+            [
+                [
+                    "/usr/sbin/ufw",
+                    "allow",
+                    "from",
+                    "198.51.100.0/24",
+                    "to",
+                    "any",
+                    "port",
+                    "4001:4100",
+                    "proto",
+                    "tcp",
+                    "comment",
+                    "relayd-allow",
+                ]
+            ],
+        )
+
 
 class BackupRestoreCliTests(unittest.TestCase):
     def test_backup_and_restore_roundtrip(self):

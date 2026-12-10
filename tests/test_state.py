@@ -51,6 +51,33 @@ class SettingsTests(unittest.TestCase):
         again = Settings.from_dict(settings.to_dict())
         self.assertEqual(again.public_host, "203.0.113.9")
         self.assertEqual(again.allow_from, ("1.2.3.4",))
+        self.assertEqual(len(again.allow_entries), 1)
+        self.assertTrue(again.allow_entries[0].enabled)
+
+    def test_allow_entries_checkbox_pause_and_clear(self):
+        settings = Settings.from_dict(
+            {
+                "allow_entries": [
+                    {"ip": "35.94.50.168/32", "enabled": True, "label": "aws-prod"},
+                    {"ip": "198.51.100.5/24", "enabled": False, "label": "office"},
+                ]
+            }
+        )
+        self.assertEqual(settings.allow_from, ("35.94.50.168",))
+        enforced, active = settings.allowlist_spec()
+        self.assertTrue(enforced)
+        self.assertEqual(active, ("35.94.50.168",))
+        self.assertEqual(settings.allow_entries[1].ip, "198.51.100.0/24")
+
+        # All entries unchecked -> still enforced with empty active list (blocks external).
+        paused = Settings.from_dict(
+            {"allow_entries": [{"ip": "35.94.50.168", "enabled": False, "label": "aws"}]}
+        )
+        self.assertEqual(paused.allowlist_spec(), (True, ()))
+
+        # Clearing allow_entries to [] clears allow_from -> open (not enforced).
+        cleared = Settings.from_dict({"allow_from": ["35.94.50.168"], "allow_entries": []})
+        self.assertEqual(cleared.allowlist_spec(), (False, ()))
 
 
 class StateStoreTests(unittest.TestCase):

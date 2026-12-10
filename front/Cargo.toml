@@ -1,6 +1,6 @@
 [package]
 name = "relayd-front"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "Low-memory async TCP/HTTP CONNECT data plane for relayd"
 license = "MIT"

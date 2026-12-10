@@ -12,7 +12,7 @@ use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 
-use crate::auth::{AuthLimiter, Credential};
+use crate::auth::{Allowlist, AuthLimiter, Credential};
 
 const CHUNK: usize = 65536;
 
@@ -67,6 +67,7 @@ pub struct PortStats {
 pub struct FrontStats {
     pub tunnels: u64,
     pub rejected: u64,
+    pub allowlist_blocked: u64,
     pub bound: Vec<PortKey>,
     pub failed: HashMap<String, String>,
     pub per_port: HashMap<String, PortStats>,
@@ -94,6 +95,8 @@ pub struct FrontCore {
     global_sem: Arc<Semaphore>,
     total_tunnels: Arc<AtomicU64>,
     auth_limiter: Arc<AuthLimiter>,
+    allowlist: RwLock<Allowlist>,
+    allowlist_blocked: AtomicU64,
     listeners: Mutex<HashMap<PortKey, ListenerHandle>>,
     failed: Mutex<HashMap<PortKey, String>>,
 }
@@ -110,9 +113,18 @@ impl FrontCore {
             global_sem,
             total_tunnels: Arc::new(AtomicU64::new(0)),
             auth_limiter,
+            allowlist: RwLock::new(Allowlist::default()),
+            allowlist_blocked: AtomicU64::new(0),
             listeners: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn set_allowlist(&self, enforced: bool, cidrs: &[String]) -> Result<(), String> {
+        let next = Allowlist::from_cidrs(enforced, cidrs)?;
+        let mut guard = self.allowlist.write().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+        Ok(())
     }
 
     pub async fn bind(
@@ -339,6 +351,7 @@ impl FrontCore {
         FrontStats {
             tunnels: self.total_tunnels.load(Ordering::Relaxed),
             rejected: self.auth_limiter.rejected_count(),
+            allowlist_blocked: self.allowlist_blocked.load(Ordering::Relaxed),
             bound,
             failed,
             per_port,
@@ -593,6 +606,13 @@ async fn handle_connection(
     mut client: TcpStream,
     peer: SocketAddr,
 ) {
+    {
+        let allowlist = core.allowlist.read().unwrap_or_else(|e| e.into_inner());
+        if !allowlist.allows(peer.ip()) {
+            core.allowlist_blocked.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
     let _guard = TunnelGuard::new(Arc::clone(&core.total_tunnels), Arc::clone(&state));
     let header_timeout = Duration::from_secs_f64(core.limits.header_s.max(0.5));
     let (head, leftover) =

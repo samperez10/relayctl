@@ -27,7 +27,7 @@ from .prober import canary as canary_probe
 from .prober import chain as chain_probe
 from .prober import exit_ip, liveness
 from .slots import PUBLIC_HIGH, PUBLIC_LOW, SOCKS_HIGH, SOCKS_LOW, SlotTable
-from .state import Settings, State, StateStore, StatsStore
+from .state import AllowEntry, Settings, State, StateStore, StatsStore
 
 LOG = logging.getLogger("relayd")
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
@@ -133,6 +133,7 @@ class Service:
             log_path=self.root / "engine.log",
         )
         self.front = await self._init_front()
+        self._sync_allowlist()
         await self._apply_engine(initial=True)
         self._started = time.time()
         self._monitor = asyncio.create_task(self._monitor_loop(), name="relayd-monitor")
@@ -367,6 +368,7 @@ class Service:
         front_rss = _proc_rss_mb(front_pid)
         rss_parts = [v for v in (daemon_rss, engine_rss, front_rss) if v is not None]
         total_rss = round(sum(rss_parts), 1) if rss_parts else None
+        enforced, active_ips = self.settings.allowlist_spec()
         return {
             "version": VERSION,
             "pid": daemon_pid,
@@ -397,6 +399,12 @@ class Service:
                 "authenticated": self.front.authenticated() if self.front else False,
                 "username": self.credentials.username,
                 "rejected": rejected,
+                "allowlist_enforced": enforced,
+                "allowlist_active": len(active_ips),
+                "allowlist_total": len(self.settings.allow_entries),
+                "allowlist_blocked": getattr(self.front, "allowlist_blocked", 0)
+                if self.front
+                else 0,
             },
             "public_host": self.settings.public_host,
             "rounds": self._rounds,
@@ -904,17 +912,88 @@ class Service:
 
     # -- settings -----------------------------------------------------------
 
+    def _sync_allowlist(self):
+        if self.front is None:
+            return
+        enforced, active = self.settings.allowlist_spec()
+        try:
+            self.front.set_allowlist(enforced, active)
+        except FrontError as exc:
+            LOG.warning("could not push allowlist to front: %s", exc)
+
+    def _firewall_span(self):
+        ports = sorted(slot.port for slot in self.state.slots)
+        if not ports:
+            return PUBLIC_LOW, PUBLIC_HIGH
+        return min(min(ports), PUBLIC_LOW), max(max(ports), PUBLIC_HIGH)
+
+    def allowlist_get(self):
+        enforced, active = self.settings.allowlist_spec()
+        span_low, span_high = self._firewall_span()
+        return {
+            "enforced": enforced,
+            "allow_from": list(active),
+            "entries": [entry.to_dict() for entry in self.settings.allow_entries],
+            "range": [span_low, span_high],
+        }
+
+    def allowlist_set(self, entries=()):
+        if not isinstance(entries, list):
+            raise RelayError("entries must be a list")
+        parsed = []
+        seen = set()
+        for raw in entries:
+            try:
+                entry = AllowEntry.from_dict(raw)
+            except ValueError as exc:
+                raise RelayError(str(exc)) from None
+            if entry.ip in seen:
+                continue
+            seen.add(entry.ip)
+            parsed.append(entry)
+        self.settings.allow_entries = tuple(parsed)
+        self.settings.allow_from = tuple(entry.ip for entry in parsed if entry.enabled)
+        self.settings.normalised()
+        self.state.settings = self.settings
+        if self.table is not None:
+            self.table.settings = self.settings
+        self._save_state()
+        self._sync_allowlist()
+        return self.allowlist_get()
+
     def settings_get(self):
         return self.settings.to_dict()
 
     def settings_set(self, **changes):
         payload = {**self.settings.to_dict(), **changes}
+        # Legacy flat `allow_from` updates reconcile structured `allow_entries`
+        # while preserving existing labels for matching IPs.
+        if "allow_from" in changes and "allow_entries" not in changes:
+            labels = {entry.ip: entry.label for entry in self.settings.allow_entries}
+            raw_from = changes["allow_from"]
+            items = (
+                [p.strip() for p in raw_from.split(",") if p.strip()]
+                if isinstance(raw_from, str)
+                else [str(p).strip() for p in (raw_from or ()) if str(p).strip()]
+            )
+            rebuilt = []
+            seen = set()
+            for item in items:
+                try:
+                    entry = AllowEntry.from_dict({"ip": item, "enabled": True, "label": labels.get(item, "")})
+                except ValueError as exc:
+                    raise RelayError(str(exc)) from None
+                if entry.ip not in seen:
+                    seen.add(entry.ip)
+                    rebuilt.append(entry.to_dict())
+            payload["allow_entries"] = rebuilt
         updated = Settings.from_dict(payload)
         restart = updated.api_port != self.settings.api_port or updated.bind_ip != self.settings.bind_ip
         self.state.settings = updated
         self.settings = updated
         self.table.settings = updated
         self._save_state()
+        self._sync_allowlist()
         output = updated.to_dict()
         output["restart_required"] = restart
         return output
@@ -941,28 +1020,39 @@ class Service:
 
     def firewall(self):
         ports = sorted(slot.port for slot in self.state.slots)
-        sources = list(self.settings.allow_from)
+        enforced, sources = self.settings.allowlist_spec()
+        sources_list = list(sources)
+        entries = [entry.to_dict() for entry in self.settings.allow_entries]
+        span_low, span_high = self._firewall_span()
         if not ports:
-            return {"ports": [], "allow_from": sources, "rules": [], "per_port": []}
-        low, high = min(ports), max(ports)
-        span_low, span_high = min(low, PUBLIC_LOW), max(high, PUBLIC_HIGH)
+            return {
+                "ports": [],
+                "range": [span_low, span_high],
+                "enforced": enforced,
+                "allow_from": sources_list,
+                "entries": entries,
+                "rules": [],
+                "per_port": [],
+            }
         rules = [
-            f"ufw allow from {address} to any port {span_low}:{span_high} proto tcp"
-            for address in sources
+            f"ufw allow from {address} to any port {span_low}:{span_high} proto tcp comment 'relayd-allow'"
+            for address in sources_list
         ]
         rules.append(
             f"# cloud firewall: allow TCP {span_low}-{span_high} from "
-            + (", ".join(sources) or "<app egress>")
+            + (", ".join(sources_list) or "<app egress>")
         )
         per_port = [
-            f"ufw allow from {address} to any port {port} proto tcp"
-            for address in sources
+            f"ufw allow from {address} to any port {port} proto tcp comment 'relayd-allow'"
+            for address in sources_list
             for port in ports
         ]
         return {
             "ports": ports,
             "range": [span_low, span_high],
-            "allow_from": sources,
+            "enforced": enforced,
+            "allow_from": sources_list,
+            "entries": entries,
             "rules": rules,
             "per_port": per_port,
         }
@@ -986,8 +1076,21 @@ class Service:
         happens to lack the Shadowsocks section still works.
         """
         if allow_from:
-            self.settings.allow_from = tuple(allow_from)
+            labels = {entry.ip: entry.label for entry in self.settings.allow_entries}
+            rebuilt = []
+            for item in allow_from:
+                try:
+                    rebuilt.append(
+                        AllowEntry.from_dict(
+                            {"ip": item, "enabled": True, "label": labels.get(str(item).strip(), "")}
+                        )
+                    )
+                except ValueError:
+                    continue
+            self.settings.allow_entries = tuple(rebuilt)
+            self.settings.allow_from = tuple(entry.ip for entry in rebuilt)
             self.state.settings = self.settings
+            self._sync_allowlist()
         if public_host:
             self.settings.public_host = public_host
             self.state.settings = self.settings
@@ -1088,6 +1191,7 @@ class Service:
             if front.running:
                 return False
             await front.start()
+            self._sync_allowlist()
             await self._bind_front()
         LOG.warning("relayd-front restarted (%d bound ports)", len(front.bound))
         return True

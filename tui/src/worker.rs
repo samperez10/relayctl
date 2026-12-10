@@ -7,7 +7,8 @@
 
 use crate::app::Screen;
 use crate::client::Client;
-use crate::model::{LiveData, NodeRow, PortRow, SecretData, Status};
+use crate::model::{AllowEntry, FirewallData, LiveData, NodeRow, PortRow, SecretData, Status};
+use crate::ufw;
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -31,8 +32,8 @@ pub enum RefreshPayload {
     Live(LiveData),
     Secrets(SecretData),
     Lines(Vec<String>),
-    Settings(Vec<(String, Value)>),
-    Firewall(Vec<String>),
+    Settings(Vec<(String, Value)>, Vec<AllowEntry>),
+    Firewall(FirewallData),
     Logs(Option<Vec<String>>),
     Check,
 }
@@ -114,7 +115,33 @@ impl Worker {
         let client = self.client.clone();
         std::thread::spawn(move || {
             while let Ok(req) = req_rx.recv() {
-                let outcome = client.call_within(&req.op, req.args, req.timeout);
+                let mut outcome = client.call_within(&req.op, req.args, req.timeout);
+                if req.op == "allowlist.set" {
+                    if let Ok(Value::Object(ref mut map)) = outcome {
+                        let enabled: Vec<String> = map
+                            .get("allow_from")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let (low, high) = map
+                            .get("range")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                let lo = arr.first()?.as_u64()? as u16;
+                                let hi = arr.get(1)?.as_u64()? as u16;
+                                Some((lo, hi))
+                            })
+                            .unwrap_or((4001, 4100));
+                        let summary = ufw::sync_ufw(&enabled, low, high);
+                        map.insert("ufw_sync".to_string(), Value::String(summary));
+                    }
+                }
                 let reply = ActionReply {
                     id: req.id,
                     label: req.label,
@@ -233,27 +260,26 @@ fn run_refresh(client: &Client, req: &RefreshReq) -> RefreshReply {
         Screen::Settings => client
             .call_within("settings.get", json!({}), Duration::from_secs(5))
             .map(|value| {
+                let entries = value
+                    .get("allow_entries")
+                    .and_then(|v| serde_json::from_value::<Vec<AllowEntry>>(v.clone()).ok())
+                    .unwrap_or_default();
                 let pairs = value
                     .as_object()
-                    .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                    .map(|map| {
+                        map.iter()
+                            .filter(|(k, _)| k.as_str() != "allow_entries")
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
                     .unwrap_or_default();
-                RefreshPayload::Settings(pairs)
+                RefreshPayload::Settings(pairs, entries)
             }),
         Screen::Firewall => client
             .call_within("firewall", json!({}), Duration::from_secs(5))
             .map(|value| {
-                let rules = value
-                    .get("rules")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                RefreshPayload::Firewall(rules)
+                let data = serde_json::from_value::<FirewallData>(value).unwrap_or_default();
+                RefreshPayload::Firewall(data)
             }),
         Screen::Logs => Ok(RefreshPayload::Logs(if req.follow_logs {
             Some(read_logs(root))

@@ -6,6 +6,7 @@ use crate::format;
 use crate::input::{InputField, PickerOption, PickerState};
 use crate::model::*;
 use crate::theme::{Theme, Tone};
+use crate::ufw;
 use crate::worker::{ActionReq, ActiveAction, RefreshPayload, RefreshReq, Worker};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Value};
@@ -87,7 +88,7 @@ impl Screen {
             Screen::Live => "space pause  s sort  R refresh",
             Screen::Logs => "f follow  e level  / filter  R refresh",
             Screen::Settings => "⏎ edit/toggle  R refresh",
-            Screen::Firewall => "c copy rule  ⏎ show  R refresh",
+            Screen::Firewall => "a add  space toggle  d rm  e manage  c copy rule  R refresh",
         }
     }
 
@@ -248,6 +249,45 @@ pub enum PromptAction {
     AddUri,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressFocus {
+    List,
+    IpInput,
+    LabelInput,
+}
+
+#[derive(Debug, Clone)]
+pub struct EgressModal {
+    pub entries: Vec<AllowEntry>,
+    pub selected: usize,
+    pub focus: EgressFocus,
+    pub ip_input: InputField,
+    pub label_input: InputField,
+    pub error: Option<String>,
+}
+
+impl EgressModal {
+    pub fn new(entries: Vec<AllowEntry>, focus_add: bool) -> Self {
+        let focus = if focus_add || entries.is_empty() {
+            EgressFocus::IpInput
+        } else {
+            EgressFocus::List
+        };
+        Self {
+            entries,
+            selected: 0,
+            focus,
+            ip_input: InputField::default(),
+            label_input: InputField::default(),
+            error: None,
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.enabled).count()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub enum Overlay {
     #[default]
@@ -278,6 +318,7 @@ pub enum Overlay {
         input: InputField,
         action: PromptAction,
     },
+    Egress(EgressModal),
     Reveal {
         title: String,
         body: Vec<String>,
@@ -304,6 +345,7 @@ pub enum Command {
     SaveLines,
     Reveal,
     EditSetting(usize),
+    ManageEgress,
     Refresh,
     RestartEngine,
 }
@@ -319,6 +361,9 @@ pub struct App {
     pub secrets: SecretData,
     pub settings: Vec<(String, Value)>,
     pub firewall: Vec<String>,
+    pub allow_entries: Vec<AllowEntry>,
+    pub allow_enforced: bool,
+    pub allow_range: [u16; 2],
     pub lines: Vec<String>,
     pub check: Vec<(u16, ProbeRow, bool)>,
     pub logs: Vec<String>,
@@ -366,6 +411,9 @@ impl App {
             secrets: SecretData::default(),
             settings: Vec::new(),
             firewall: Vec::new(),
+            allow_entries: Vec::new(),
+            allow_enforced: false,
+            allow_range: [4001, 4100],
             lines: Vec::new(),
             check: Vec::new(),
             logs: Vec::new(),
@@ -509,11 +557,18 @@ impl App {
                 }
                 Ok(RefreshPayload::Secrets(secrets)) => self.secrets = secrets,
                 Ok(RefreshPayload::Lines(lines)) => self.lines = lines,
-                Ok(RefreshPayload::Settings(mut settings)) => {
+                Ok(RefreshPayload::Settings(mut settings, entries)) => {
                     settings.sort_by(|a, b| a.0.cmp(&b.0));
                     self.settings = settings;
+                    self.allow_enforced = !entries.is_empty();
+                    self.allow_entries = entries;
                 }
-                Ok(RefreshPayload::Firewall(rules)) => self.firewall = rules,
+                Ok(RefreshPayload::Firewall(data)) => {
+                    self.firewall = data.rules;
+                    self.allow_entries = data.entries;
+                    self.allow_enforced = data.enforced;
+                    self.allow_range = data.range;
+                }
                 Ok(RefreshPayload::Logs(Some(logs))) => {
                     self.logs = logs;
                     if self.following {
@@ -695,6 +750,31 @@ impl App {
                 }
             }
             "engine.restart" => self.note("engine restarted"),
+            "allowlist.set" => {
+                if let Some(entries) = value
+                    .get("entries")
+                    .and_then(|v| serde_json::from_value::<Vec<AllowEntry>>(v.clone()).ok())
+                {
+                    self.allow_enforced = value
+                        .get("enforced")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(!entries.is_empty());
+                    self.allow_entries = entries.clone();
+                    if let Overlay::Egress(ref mut modal) = self.overlay {
+                        modal.entries = entries;
+                        if modal.entries.is_empty() {
+                            modal.selected = 0;
+                        } else {
+                            modal.selected = modal.selected.min(modal.entries.len() - 1);
+                        }
+                    }
+                }
+                let sync = value
+                    .get("ufw_sync")
+                    .and_then(Value::as_str)
+                    .unwrap_or("front enforced");
+                self.note(format!("{label} · {sync}"));
+            }
             "settings.set" => {
                 let restart = value
                     .get("restart_required")
@@ -809,7 +889,13 @@ impl App {
             Screen::Lines => self.filtered_lines().len(),
             Screen::Logs => self.filtered_logs().len(),
             Screen::Settings => self.settings.len(),
-            Screen::Firewall => self.firewall.len(),
+            Screen::Firewall => {
+                if self.allow_entries.is_empty() {
+                    self.firewall.len()
+                } else {
+                    self.allow_entries.len() + self.firewall.len()
+                }
+            }
         }
     }
 
@@ -1231,6 +1317,10 @@ impl App {
             Command::Reveal => self.trigger_reveal(),
             Command::EditSetting(index) => {
                 if let Some((key, value)) = self.settings.get(index).cloned() {
+                    if key == "allow_from" {
+                        self.open_egress_modal(false);
+                        return;
+                    }
                     if let Value::Bool(current) = value {
                         let mut map = serde_json::Map::new();
                         map.insert(key.clone(), Value::Bool(!current));
@@ -1258,6 +1348,7 @@ impl App {
                     };
                 }
             }
+            Command::ManageEgress => self.open_egress_modal(false),
             Command::Refresh => self.refresh(),
             Command::RestartEngine => {
                 self.overlay = Overlay::Confirm {
@@ -1378,6 +1469,183 @@ impl App {
         };
     }
 
+    pub fn open_egress_modal(&mut self, focus_add: bool) {
+        let mut entries = self.allow_entries.clone();
+        if entries.is_empty() {
+            if let Some((_, Value::Array(items))) =
+                self.settings.iter().find(|(k, _)| k == "allow_from")
+            {
+                for item in items {
+                    if let Some(ip) = item.as_str() {
+                        if !ip.trim().is_empty() {
+                            entries.push(AllowEntry {
+                                ip: ip.trim().to_string(),
+                                enabled: true,
+                                label: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.overlay = Overlay::Egress(EgressModal::new(entries, focus_add));
+        self.dirty = true;
+    }
+
+    fn submit_egress(&mut self, entries: Vec<AllowEntry>, label: String) {
+        self.allow_enforced = !entries.is_empty();
+        self.allow_entries = entries.clone();
+        let active: Vec<Value> = entries
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| Value::String(e.ip.clone()))
+            .collect();
+        if let Some((_, val)) = self.settings.iter_mut().find(|(k, _)| k == "allow_from") {
+            *val = Value::Array(active);
+        }
+        let payload = serde_json::to_value(&entries).unwrap_or_else(|_| json!([]));
+        if self.offline {
+            self.note(label);
+        } else {
+            self.dispatch(
+                label,
+                "allowlist.set",
+                json!({"entries": payload}),
+                Duration::from_secs(20),
+            );
+        }
+    }
+
+    fn handle_egress_key(&mut self, mut modal: EgressModal, key: KeyEvent) {
+        match modal.focus {
+            EgressFocus::List => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.overlay = Overlay::None;
+                    return;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !modal.entries.is_empty() {
+                        modal.selected = (modal.selected + 1).min(modal.entries.len() - 1);
+                    }
+                    modal.error = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    modal.selected = modal.selected.saturating_sub(1);
+                    modal.error = None;
+                }
+                KeyCode::Char(' ') | KeyCode::Enter => {
+                    if let Some(entry) = modal.entries.get_mut(modal.selected) {
+                        entry.enabled = !entry.enabled;
+                        let verb = if entry.enabled {
+                            format!("enabled {}", entry.ip)
+                        } else {
+                            format!("paused {}", entry.ip)
+                        };
+                        let updated = modal.entries.clone();
+                        modal.error = None;
+                        self.overlay = Overlay::Egress(modal);
+                        self.submit_egress(updated, verb);
+                        return;
+                    }
+                    modal.focus = EgressFocus::IpInput;
+                }
+                KeyCode::Char('a') | KeyCode::Tab => {
+                    modal.focus = EgressFocus::IpInput;
+                    modal.error = None;
+                }
+                KeyCode::Char('d') | KeyCode::Char('x') | KeyCode::Delete
+                    if modal.selected < modal.entries.len() =>
+                {
+                    let removed = modal.entries.remove(modal.selected);
+                    if modal.entries.is_empty() {
+                        modal.selected = 0;
+                    } else {
+                        modal.selected = modal.selected.min(modal.entries.len() - 1);
+                    }
+                    let updated = modal.entries.clone();
+                    modal.error = None;
+                    self.overlay = Overlay::Egress(modal);
+                    self.submit_egress(updated, format!("removed {}", removed.ip));
+                    return;
+                }
+                _ => {}
+            },
+            EgressFocus::IpInput | EgressFocus::LabelInput => match key.code {
+                KeyCode::Esc => {
+                    modal.error = None;
+                    if modal.entries.is_empty()
+                        && modal.ip_input.text().is_empty()
+                        && modal.label_input.text().is_empty()
+                    {
+                        self.overlay = Overlay::None;
+                        return;
+                    }
+                    modal.focus = EgressFocus::List;
+                }
+                KeyCode::Tab | KeyCode::BackTab => {
+                    modal.focus = match modal.focus {
+                        EgressFocus::IpInput => EgressFocus::LabelInput,
+                        EgressFocus::LabelInput => EgressFocus::IpInput,
+                        EgressFocus::List => EgressFocus::IpInput,
+                    };
+                    modal.error = None;
+                }
+                KeyCode::Down if modal.focus == EgressFocus::IpInput => {
+                    modal.focus = EgressFocus::LabelInput;
+                }
+                KeyCode::Up if modal.focus == EgressFocus::LabelInput => {
+                    modal.focus = EgressFocus::IpInput;
+                }
+                KeyCode::Up if modal.focus == EgressFocus::IpInput && !modal.entries.is_empty() => {
+                    modal.focus = EgressFocus::List;
+                }
+                KeyCode::Enter => match ufw::parse_and_normalize_ip(modal.ip_input.text()) {
+                    Ok(ip) => {
+                        if modal.entries.iter().any(|e| e.ip == ip) {
+                            modal.error = Some(format!("{ip} is already in the list"));
+                        } else {
+                            let label: String = modal
+                                .label_input
+                                .text()
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .chars()
+                                .take(32)
+                                .collect();
+                            modal.entries.push(AllowEntry {
+                                ip: ip.clone(),
+                                enabled: true,
+                                label,
+                            });
+                            modal.selected = modal.entries.len() - 1;
+                            modal.ip_input = InputField::default();
+                            modal.label_input = InputField::default();
+                            modal.error = None;
+                            modal.focus = EgressFocus::List;
+                            let updated = modal.entries.clone();
+                            self.overlay = Overlay::Egress(modal);
+                            self.submit_egress(updated, format!("allowed {ip}"));
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        modal.error = Some(err);
+                    }
+                },
+                _ => {
+                    modal.error = None;
+                    if modal.focus == EgressFocus::IpInput {
+                        modal.ip_input.handle_key(key);
+                    } else {
+                        modal.label_input.handle_key(key);
+                    }
+                }
+            },
+        }
+        self.overlay = Overlay::Egress(modal);
+    }
+
     fn trigger_reveal(&mut self) {
         match self.screen {
             Screen::Lines => {
@@ -1441,7 +1709,12 @@ impl App {
                 }
             }
             Screen::Firewall => {
-                if let Some(rule) = self.firewall.get(self.selected).cloned() {
+                if !self.allow_entries.is_empty() && self.selected < self.allow_entries.len() {
+                    self.open_egress_modal(false);
+                    return;
+                }
+                let rule_idx = self.selected.saturating_sub(self.allow_entries.len());
+                if let Some(rule) = self.firewall.get(rule_idx).cloned() {
                     self.copy_to_clipboard(rule.clone());
                     self.note("copied firewall rule");
                     self.reveal("firewall rule (copied)", vec![rule]);
@@ -1670,7 +1943,42 @@ impl App {
             KeyCode::Char('c') if self.screen == Screen::Ports || self.screen == Screen::Check => {
                 self.run(Command::ChainPorts)
             }
-            KeyCode::Char('c') if self.screen == Screen::Firewall => self.run(Command::Reveal),
+            KeyCode::Char('c') if self.screen == Screen::Firewall => {
+                let rule_idx = self.selected.saturating_sub(self.allow_entries.len());
+                if let Some(rule) = self.firewall.get(rule_idx).cloned() {
+                    self.copy_to_clipboard(rule.clone());
+                    self.note("copied firewall rule");
+                    self.reveal("firewall rule (copied)", vec![rule]);
+                } else if let Some(rule) = self.firewall.first().cloned() {
+                    self.copy_to_clipboard(rule.clone());
+                    self.note("copied firewall rule");
+                    self.reveal("firewall rule (copied)", vec![rule]);
+                } else {
+                    self.warn("no firewall rule available");
+                }
+            }
+            KeyCode::Char('a') if self.screen == Screen::Firewall => self.open_egress_modal(true),
+            KeyCode::Char('e') if self.screen == Screen::Firewall => self.open_egress_modal(false),
+            KeyCode::Char(' ') if self.screen == Screen::Firewall => {
+                if self.selected < self.allow_entries.len() {
+                    let mut entries = self.allow_entries.clone();
+                    entries[self.selected].enabled = !entries[self.selected].enabled;
+                    let verb = if entries[self.selected].enabled {
+                        format!("enabled {}", entries[self.selected].ip)
+                    } else {
+                        format!("paused {}", entries[self.selected].ip)
+                    };
+                    self.submit_egress(entries, verb);
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete if self.screen == Screen::Firewall => {
+                if self.selected < self.allow_entries.len() {
+                    let mut entries = self.allow_entries.clone();
+                    let removed = entries.remove(self.selected);
+                    self.submit_egress(entries, format!("removed {}", removed.ip));
+                    self.clamp();
+                }
+            }
             KeyCode::Char('y') => self.run(Command::Reveal),
             KeyCode::Char('w') if self.screen == Screen::Lines => self.run(Command::SaveLines),
             KeyCode::Char('p') if self.screen == Screen::Nodes => {
@@ -1863,6 +2171,10 @@ impl App {
                         };
                     }
                 }
+                Some(true)
+            }
+            Overlay::Egress(modal) => {
+                self.handle_egress_key(modal, key);
                 Some(true)
             }
             Overlay::Prompt {
@@ -2118,6 +2430,11 @@ impl App {
                 label: "save the lines to a file".into(),
                 hint: "0600, one per port".into(),
                 command: Command::SaveLines,
+            },
+            PaletteItem {
+                label: "manage egress IPs".into(),
+                hint: "add, pause or remove allowed source IPs".into(),
+                command: Command::ManageEgress,
             },
             PaletteItem {
                 label: "restart the engine".into(),
@@ -2529,5 +2846,55 @@ mod tests {
         let mut app = app();
         app.nodes[0].score = f64::NAN;
         assert!(app.best_node().is_some());
+    }
+
+    #[test]
+    fn egress_modal_adds_validates_toggles_and_deletes_ips() {
+        let mut app = app();
+        app.switch(Screen::Settings);
+        // Select allow_from (index 0) and press Enter -> opens Egress modal.
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.overlay, Overlay::Egress(_)));
+
+        // Focus Add form, try an invalid IP first -> error shown, list unchanged.
+        press(&mut app, KeyCode::Char('a'));
+        for ch in "not-an-ip".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        match &app.overlay {
+            Overlay::Egress(modal) => assert!(modal.error.is_some()),
+            other => panic!("expected Egress modal, got {other:?}"),
+        }
+
+        // Clear with Ctrl+U, type valid IP, Tab to label, type label, press Enter.
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "203.0.113.5".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Tab);
+        for ch in "staging".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(app
+            .allow_entries
+            .iter()
+            .any(|e| e.ip == "203.0.113.5" && e.enabled && e.label == "staging"));
+
+        // Toggle checkbox on newly added entry (now selected) with Space.
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app
+            .allow_entries
+            .iter()
+            .any(|e| e.ip == "203.0.113.5" && !e.enabled));
+
+        // Delete it with 'd'.
+        press(&mut app, KeyCode::Char('d'));
+        assert!(!app.allow_entries.iter().any(|e| e.ip == "203.0.113.5"));
+
+        // Esc closes the modal.
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.overlay, Overlay::None));
     }
 }

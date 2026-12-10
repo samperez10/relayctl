@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -73,6 +74,69 @@ def _as_tuple(value, default):
     return tuple(item for item in items if item)
 
 
+def normalise_allow_ip(value):
+    """Validate and normalise one IPv4, IPv6, or CIDR allowlist address."""
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError("IP address cannot be empty")
+    net = ipaddress.ip_network(text, strict=False)
+    if (net.version == 4 and net.prefixlen == 32) or (net.version == 6 and net.prefixlen == 128):
+        return str(net.network_address)
+    return str(net)
+
+
+def _clean_label(value):
+    text = " ".join(str(value or "").split())
+    return text[:32]
+
+
+@dataclass(slots=True)
+class AllowEntry:
+    """One saved egress IP/CIDR with an enable checkbox and optional label."""
+
+    ip: str
+    enabled: bool = True
+    label: str = ""
+
+    def to_dict(self):
+        return {"ip": self.ip, "enabled": bool(self.enabled), "label": self.label}
+
+    @classmethod
+    def from_dict(cls, raw):
+        if isinstance(raw, cls):
+            return cls(
+                ip=normalise_allow_ip(raw.ip),
+                enabled=bool(raw.enabled),
+                label=_clean_label(raw.label),
+            )
+        if isinstance(raw, str):
+            return cls(ip=normalise_allow_ip(raw), enabled=True, label="")
+        if isinstance(raw, dict):
+            return cls(
+                ip=normalise_allow_ip(raw.get("ip", "")),
+                enabled=bool(raw.get("enabled", True)),
+                label=_clean_label(raw.get("label", "")),
+            )
+        raise ValueError(f"invalid allowlist entry: {raw!r}")
+
+
+def _normalise_allow_entries(raw):
+    if not raw:
+        return ()
+    entries = []
+    seen = set()
+    for item in raw:
+        try:
+            entry = AllowEntry.from_dict(item)
+        except ValueError:
+            continue
+        if entry.ip in seen:
+            continue
+        seen.add(entry.ip)
+        entries.append(entry)
+    return tuple(entries)
+
+
 @dataclass(slots=True)
 class Settings:
     """Tunables. Every field has a sane default: an empty state file works."""
@@ -95,11 +159,23 @@ class Settings:
     bind_ip: str = "0.0.0.0"
     public_host: str = ""
     allow_from: tuple[str, ...] = ()
+    allow_entries: tuple[AllowEntry, ...] = ()
     probe_url: str = DEFAULT_PROBE_URL
     canary_url: str = DEFAULT_PROBE_URL
     chain_url: str = DEFAULT_CHAIN_URL
     chain_markers: tuple[str, ...] = DEFAULT_CHAIN_MARKERS
     chain_blockers: tuple[str, ...] = DEFAULT_CHAIN_BLOCKERS
+
+    def allowlist_spec(self):
+        """Return ``(enforced, enabled_ips)`` for data-plane enforcement.
+
+        * 0 saved entries -> ``(False, ())`` (auth-only open on fresh installs).
+        * >= 1 saved entries -> ``(True, tuple_of_enabled_ips)`` (if all entries
+          are unchecked, ``(True, ())`` blocks all non-loopback traffic).
+        """
+        if not self.allow_entries:
+            return False, ()
+        return True, tuple(entry.ip for entry in self.allow_entries if entry.enabled)
 
     def normalised(self):
         self.probe_interval = _as_int(self.probe_interval, 60, low=10, high=3600)
@@ -120,6 +196,15 @@ class Settings:
         self.max_swaps_per_hour = _as_int(self.max_swaps_per_hour, 3, low=1, high=60)
         self.api_port = _as_int(self.api_port, 19190, low=1024, high=65535)
         self.allow_from = _as_tuple(self.allow_from, ())
+        self.allow_entries = _normalise_allow_entries(self.allow_entries)
+        if self.allow_entries:
+            self.allow_from = tuple(entry.ip for entry in self.allow_entries if entry.enabled)
+        elif self.allow_from:
+            # Backwards-compatible migration from legacy flat allow_from lists.
+            migrated = _normalise_allow_entries(self.allow_from)
+            if migrated:
+                self.allow_entries = migrated
+                self.allow_from = tuple(entry.ip for entry in migrated)
         self.chain_markers = _as_tuple(self.chain_markers, DEFAULT_CHAIN_MARKERS)
         self.chain_blockers = _as_tuple(self.chain_blockers, DEFAULT_CHAIN_BLOCKERS)
         if not str(self.bind_ip).strip():
@@ -159,6 +244,7 @@ class Settings:
         }
         for name in ("allow_from", "chain_markers", "chain_blockers"):
             data[name] = list(data[name])
+        data["allow_entries"] = [entry.to_dict() for entry in self.allow_entries]
         return data
 
     @classmethod
@@ -170,6 +256,10 @@ class Settings:
         for name, fallback in known.items():
             value = data.get(name, fallback)
             payload[name] = value
+        # If allow_entries is explicitly provided as an empty list, honour it
+        # (clearing the allowlist) rather than reviving stale allow_from entries.
+        if "allow_entries" in data and not data.get("allow_entries"):
+            payload["allow_from"] = ()
         return cls(**payload).normalised()
 
 

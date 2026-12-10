@@ -33,6 +33,10 @@ enum Command {
         port: u16,
         credential: Credential,
     },
+    SetAllowlist {
+        enforced: bool,
+        cidrs: Vec<String>,
+    },
     StopAccepting,
     Drain {
         grace_s: Option<f64>,
@@ -142,6 +146,10 @@ async fn dispatch(line: &str, core: &Arc<FrontCore>) -> Value {
             Ok(()) => json!({"ok": true}),
             Err(err) => json!({"ok": false, "error": err}),
         },
+        Command::SetAllowlist { enforced, cidrs } => match core.set_allowlist(enforced, &cidrs) {
+            Ok(()) => json!({"ok": true}),
+            Err(err) => json!({"ok": false, "error": err}),
+        },
         Command::StopAccepting => {
             core.stop_accepting().await;
             json!({"ok": true})
@@ -157,6 +165,7 @@ async fn dispatch(line: &str, core: &Arc<FrontCore>) -> Value {
                 "ok": true,
                 "tunnels": stats.tunnels,
                 "rejected": stats.rejected,
+                "allowlist_blocked": stats.allowlist_blocked,
                 "bound": stats.bound,
                 "failed": stats.failed,
                 "per_port": stats.per_port,

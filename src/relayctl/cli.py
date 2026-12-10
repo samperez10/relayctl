@@ -14,6 +14,8 @@ from relayd import AUTHOR, VERSION
 from relayd.control import DEFAULT_TIMEOUT, LONG_TIMEOUT, ControlClient, default_root, default_socket
 from relayd.errors import ControlError, RelayError
 from relayd.files import write_atomic
+from relayd.state import normalise_allow_ip
+from .firewall_sync import sync_ufw
 
 BACKUP_FILES = ("state.json", "nodes.json", "credentials.json")
 
@@ -305,7 +307,86 @@ def cmd_settings(args):
             continue
         changes[key.strip()] = coerce(value)
     data = client(args).call("settings.set", **changes)
+    if "allow_from" in changes or "allow_entries" in changes:
+        fw = client(args).call("allowlist.get")
+        span = fw.get("range") or [4001, 4100]
+        sync = sync_ufw(fw.get("allow_from") or (), span[0], span[1])
+        data["ufw_sync"] = sync.summary()
     print(json.dumps(data, indent=2))
+    return 0
+
+
+def cmd_allow(args):
+    client_ = client(args)
+    current = client_.call("allowlist.get")
+    entries = list(current.get("entries") or [])
+    action = args.action
+
+    if action == "list":
+        if args.json:
+            print(json.dumps(current, indent=2))
+            return 0
+        if not entries:
+            print("no egress IPs configured (open to any client with valid credentials)")
+            return 0
+        enforced = "enforced" if current.get("enforced") else "open"
+        active = sum(1 for item in entries if item.get("enabled"))
+        print(f"egress allowlist: {active}/{len(entries)} active ({enforced})")
+        for item in entries:
+            mark = "[x]" if item.get("enabled") else "[ ]"
+            label = f"  {item['label']}" if item.get("label") else ""
+            state = "" if item.get("enabled") else " (paused)"
+            print(f"  {mark} {item['ip']}{label}{state}")
+        return 0
+
+    try:
+        target = normalise_allow_ip(args.ip)
+    except ValueError as exc:
+        raise RelayError(str(exc)) from None
+
+    if action == "add":
+        found = False
+        for item in entries:
+            if item["ip"] == target:
+                item["enabled"] = True
+                if args.label is not None:
+                    item["label"] = args.label
+                found = True
+                break
+        if not found:
+            entries.append(
+                {"ip": target, "enabled": True, "label": args.label or ""}
+            )
+    elif action in ("enable", "disable"):
+        want = action == "enable"
+        matched = False
+        for item in entries:
+            if item["ip"] == target:
+                item["enabled"] = want
+                matched = True
+                break
+        if not matched:
+            raise RelayError(f"{target} is not in the allowlist")
+    elif action == "rm":
+        before = len(entries)
+        entries = [item for item in entries if item["ip"] != target]
+        if len(entries) == before:
+            raise RelayError(f"{target} is not in the allowlist")
+
+    updated = client_.call("allowlist.set", entries=entries)
+    span = updated.get("range") or [4001, 4100]
+    sync = sync_ufw(updated.get("allow_from") or (), span[0], span[1])
+    if args.json:
+        updated["ufw_sync"] = sync.summary()
+        print(json.dumps(updated, indent=2))
+        return 0
+    verb = {
+        "add": "allowed",
+        "enable": "enabled",
+        "disable": "paused",
+        "rm": "removed",
+    }[action]
+    print(f"{verb} {target} (front enforced · {sync.summary()})")
     return 0
 
 
@@ -399,6 +480,10 @@ def cmd_export(args):
 
 def cmd_firewall(args):
     data = client(args).call("firewall")
+    if getattr(args, "apply", False):
+        span = data.get("range") or [4001, 4100]
+        sync = sync_ufw(data.get("allow_from") or (), span[0], span[1])
+        data["ufw_sync"] = sync.summary()
     if args.json:
         print(json.dumps(data, indent=2))
         return 0
@@ -409,6 +494,8 @@ def cmd_firewall(args):
           f"{', '.join(data['allow_from']) or '<app egress>'}")
     for rule in data["rules"]:
         print(rule)
+    if getattr(args, "apply", False):
+        print(f"sync: {data['ufw_sync']}")
     if args.per_port:
         print("\nper-port alternative:")
         for rule in data["per_port"]:
@@ -619,8 +706,32 @@ def build_parser():
 
     firewall = sub.add_parser("firewall", help="firewall rules for the assigned range")
     firewall.add_argument("--per-port", action="store_true")
+    firewall.add_argument("--apply", action="store_true", help="sync relayd-allow ufw rules now")
     firewall.add_argument("--json", action="store_true")
     firewall.set_defaults(handler=cmd_firewall)
+
+    allow = sub.add_parser("allow", help="manage egress IP allowlist (auto-enforced + ufw sync)")
+    allow_sub = allow.add_subparsers(dest="action", required=True)
+    allow_list = allow_sub.add_parser("list", help="show saved egress IPs and enabled state")
+    allow_list.add_argument("--json", action="store_true")
+    allow_list.set_defaults(handler=cmd_allow, ip=None, label=None)
+    allow_add = allow_sub.add_parser("add", help="add and allow an IP or CIDR")
+    allow_add.add_argument("ip", help="IPv4, IPv6, or CIDR")
+    allow_add.add_argument("--label", default=None, help="optional short label")
+    allow_add.add_argument("--json", action="store_true")
+    allow_add.set_defaults(handler=cmd_allow)
+    allow_en = allow_sub.add_parser("enable", help="re-enable a paused IP")
+    allow_en.add_argument("ip")
+    allow_en.add_argument("--json", action="store_true")
+    allow_en.set_defaults(handler=cmd_allow, label=None)
+    allow_dis = allow_sub.add_parser("disable", help="pause an IP without deleting it")
+    allow_dis.add_argument("ip")
+    allow_dis.add_argument("--json", action="store_true")
+    allow_dis.set_defaults(handler=cmd_allow, label=None)
+    allow_rm = allow_sub.add_parser("rm", help="permanently remove an IP")
+    allow_rm.add_argument("ip")
+    allow_rm.add_argument("--json", action="store_true")
+    allow_rm.set_defaults(handler=cmd_allow, label=None)
 
     boot = sub.add_parser("bootstrap", help="import an inventory, probe, assign ports")
     boot.add_argument(

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -6,6 +7,111 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_TRACKED_PEERS: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpNet {
+    V4 { addr: u32, mask: u32 },
+    V6 { addr: u128, mask: u128 },
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+impl IpNet {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty CIDR".to_string());
+        }
+        let (addr_str, prefix_opt) = match trimmed.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (trimmed, None),
+        };
+        let ip: IpAddr = addr_str
+            .parse()
+            .map_err(|_| format!("invalid IP address: {trimmed}"))?;
+        match normalize_ip(ip) {
+            IpAddr::V4(v4) => {
+                let prefix: u32 = match prefix_opt {
+                    Some(p) => p
+                        .parse()
+                        .map_err(|_| format!("invalid IPv4 prefix: {trimmed}"))?,
+                    None => 32,
+                };
+                if prefix > 32 {
+                    return Err(format!("IPv4 prefix out of range: {trimmed}"));
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                let addr = u32::from(v4) & mask;
+                Ok(IpNet::V4 { addr, mask })
+            }
+            IpAddr::V6(v6) => {
+                let prefix: u32 = match prefix_opt {
+                    Some(p) => p
+                        .parse()
+                        .map_err(|_| format!("invalid IPv6 prefix: {trimmed}"))?,
+                    None => 128,
+                };
+                if prefix > 128 {
+                    return Err(format!("IPv6 prefix out of range: {trimmed}"));
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                let addr = u128::from(v6) & mask;
+                Ok(IpNet::V6 { addr, mask })
+            }
+        }
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, normalize_ip(ip)) {
+            (IpNet::V4 { addr, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == addr,
+            (IpNet::V6 { addr, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == addr,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Allowlist {
+    pub enforced: bool,
+    pub nets: Vec<IpNet>,
+}
+
+impl Allowlist {
+    pub fn from_cidrs(enforced: bool, cidrs: &[String]) -> Result<Self, String> {
+        let mut nets = Vec::with_capacity(cidrs.len());
+        for raw in cidrs {
+            nets.push(IpNet::parse(raw)?);
+        }
+        Ok(Self { enforced, nets })
+    }
+
+    pub fn allows(&self, ip: IpAddr) -> bool {
+        let norm = normalize_ip(ip);
+        if norm.is_loopback() {
+            return true;
+        }
+        if !self.enforced {
+            return true;
+        }
+        self.nets.iter().any(|net| net.contains(norm))
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Credential {
@@ -301,5 +407,30 @@ mod tests {
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn allowlist_matches_ipv4_cidr_mapped_ipv6_and_loopback() {
+        let list = Allowlist::from_cidrs(
+            true,
+            &["35.94.50.168".to_string(), "10.20.0.0/16".to_string()],
+        )
+        .unwrap();
+        assert!(list.allows("35.94.50.168".parse().unwrap()));
+        assert!(list.allows("::ffff:35.94.50.168".parse().unwrap()));
+        assert!(list.allows("10.20.5.9".parse().unwrap()));
+        assert!(list.allows("127.0.0.1".parse().unwrap()));
+        assert!(list.allows("::1".parse().unwrap()));
+        assert!(!list.allows("35.94.50.169".parse().unwrap()));
+        assert!(!list.allows("192.168.1.1".parse().unwrap()));
+
+        // Enforced with empty nets blocks all non-loopback peers (all unchecked).
+        let paused = Allowlist::from_cidrs(true, &[]).unwrap();
+        assert!(paused.allows("127.0.0.1".parse().unwrap()));
+        assert!(!paused.allows("35.94.50.168".parse().unwrap()));
+
+        // Unenforced allows everyone (0 saved entries).
+        let open = Allowlist::from_cidrs(false, &[]).unwrap();
+        assert!(open.allows("35.94.50.168".parse().unwrap()));
     }
 }

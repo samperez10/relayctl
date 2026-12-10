@@ -40,6 +40,8 @@ OPS = {
     "live": "live",
     "settings.get": "settings_get",
     "settings.set": "settings_set",
+    "allowlist.get": "allowlist_get",
+    "allowlist.set": "allowlist_set",
     "export": "export",
     "firewall": "firewall",
     "bootstrap": "bootstrap",

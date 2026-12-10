@@ -62,6 +62,9 @@ class RustFront:
         self._bytes_in = {}
         self._bytes_out = {}
         self._stats_at = 0.0
+        self._allow_enforced = False
+        self._allow_cidrs = ()
+        self.allowlist_blocked = 0
         self.rejected = 0
         self.failed = {}
 
@@ -172,6 +175,15 @@ class RustFront:
             try:
                 reply = await self._rpc({"cmd": "ping"}, timeout=0.5)
                 if reply.get("ok"):
+                    if self._allow_enforced or self._allow_cidrs:
+                        await self._rpc(
+                            {
+                                "cmd": "set_allowlist",
+                                "enforced": self._allow_enforced,
+                                "cidrs": list(self._allow_cidrs),
+                            },
+                            timeout=2.0,
+                        )
                     return self
             except FrontError as exc:
                 last_err = exc
@@ -299,6 +311,19 @@ class RustFront:
         self._creds[key] = credential
         return credential
 
+    def set_allowlist(self, enforced, cidrs=()):
+        """Push the source-IP allowlist live to ``relayd-front``."""
+        self._allow_enforced = bool(enforced)
+        self._allow_cidrs = tuple(str(item) for item in (cidrs or ()))
+        if self.running:
+            self._rpc_sync(
+                {
+                    "cmd": "set_allowlist",
+                    "enforced": self._allow_enforced,
+                    "cidrs": list(self._allow_cidrs),
+                }
+            )
+
     async def stop_accepting(self):
         if self.running:
             await self._rpc({"cmd": "stop_accepting"})
@@ -339,6 +364,7 @@ class RustFront:
         self._stats_at = time.monotonic()
         self._tunnels = int(reply.get("tunnels", 0))
         self.rejected = int(reply.get("rejected", 0))
+        self.allowlist_blocked = int(reply.get("allowlist_blocked", 0))
         port_tunnels = {}
         errors_502 = {}
         bytes_in = {}

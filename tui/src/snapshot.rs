@@ -2,7 +2,7 @@
 //! them, and the test compares the repository's copy against a fresh render.
 //! TestBackend makes a frame a plain string, so layout changes are reviewable.
 
-use crate::app::{App, Overlay, Screen};
+use crate::app::{App, EgressModal, Overlay, Screen};
 use crate::client::Client;
 use crate::input::InputField;
 use crate::model::*;
@@ -79,6 +79,26 @@ pub fn cases() -> Vec<Case> {
             name: "firewall-100",
             screen: Screen::Firewall,
             overlay: Overlay::None,
+            ascii: false,
+        },
+        Case {
+            name: "egress-100",
+            screen: Screen::Firewall,
+            overlay: Overlay::Egress(EgressModal::new(
+                vec![
+                    AllowEntry {
+                        ip: "35.94.50.168".into(),
+                        enabled: true,
+                        label: "aws-prod".into(),
+                    },
+                    AllowEntry {
+                        ip: "198.51.100.0/24".into(),
+                        enabled: false,
+                        label: "office-vpn".into(),
+                    },
+                ],
+                false,
+            )),
             ascii: false,
         },
         Case {
@@ -278,6 +298,7 @@ pub fn fixture(case: &Case) -> App {
         "159.223.150.182:4025:relayd:Q3fHjL8Pv2Xc5Zt".into(),
     ];
     app.settings = vec![
+        ("allow_from".into(), serde_json::json!(["35.94.50.168"])),
         ("probe_interval".into(), serde_json::json!(60)),
         ("chain_interval".into(), serde_json::json!(600)),
         ("auth_grace".into(), serde_json::json!(900)),
@@ -286,9 +307,22 @@ pub fn fixture(case: &Case) -> App {
         ("public_host".into(), serde_json::json!("159.223.150.182")),
         ("bind_ip".into(), serde_json::json!("0.0.0.0")),
     ];
+    app.allow_enforced = true;
+    app.allow_entries = vec![
+        AllowEntry {
+            ip: "35.94.50.168".into(),
+            enabled: true,
+            label: "aws-prod".into(),
+        },
+        AllowEntry {
+            ip: "198.51.100.0/24".into(),
+            enabled: false,
+            label: "office-vpn".into(),
+        },
+    ];
     app.firewall = vec![
-        "ufw allow from 35.94.50.168 to any port 4001:4100 proto tcp".into(),
-        "cloud firewall: allow TCP 4001-4100 from 35.94.50.168".into(),
+        "ufw allow from 35.94.50.168 to any port 4001:4100 proto tcp comment 'relayd-allow'".into(),
+        "# cloud firewall: allow TCP 4001-4100 from 35.94.50.168".into(),
     ];
     app.logs = vec![
         "14:22:03 WARNING port 4013 moved vl-139-99-202-40 -> vl-149-33-13-11".into(),

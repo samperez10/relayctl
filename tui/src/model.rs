@@ -2,7 +2,7 @@
 //! Every field defaults gracefully so a minor daemon/client mismatch degrades
 //! instead of panicking.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 fn yes() -> bool {
     true
@@ -182,6 +182,37 @@ pub struct SecretData {
     pub legacy_grace_s: i64,
     #[serde(default)]
     pub ports: Vec<SecretRow>,
+}
+
+/// One saved egress IP/CIDR entry with checkbox state and optional label.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowEntry {
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub label: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FirewallData {
+    #[serde(default)]
+    pub enforced: bool,
+    #[serde(default = "default_range")]
+    pub range: [u16; 2],
+    #[serde(default)]
+    pub entries: Vec<AllowEntry>,
+    #[serde(default)]
+    pub rules: Vec<String>,
+}
+
+fn default_range() -> [u16; 2] {
+    [4001, 4100]
 }
 
 /// A probe or chain result for one port.

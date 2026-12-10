@@ -14,6 +14,7 @@ import asyncio
 import base64
 import contextlib
 import hmac
+import ipaddress
 import logging
 import socket
 import time
@@ -122,8 +123,36 @@ class Front:
         self._tasks = set()
         self._fails = {}
         self._reject_log = {}
+        self._allow_enforced = False
+        self._allow_nets = ()
+        self.allowlist_blocked = 0
         self.rejected = 0
         self.failed = {}
+
+    def set_allowlist(self, enforced, cidrs=()):
+        """Update the live source-IP allowlist without touching open listeners."""
+        nets = []
+        for raw in cidrs or ():
+            try:
+                nets.append(ipaddress.ip_network(str(raw).strip(), strict=False))
+            except ValueError as exc:
+                raise FrontError(f"invalid allowlist CIDR {raw!r}: {exc}") from None
+        self._allow_enforced = bool(enforced)
+        self._allow_nets = tuple(nets)
+
+    def _ip_allowed(self, peer):
+        if not self._allow_enforced:
+            return True
+        raw_ip = peer[0] if peer else ""
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if addr.is_loopback:
+            return True
+        return any(addr in net for net in self._allow_nets)
 
     @property
     def pid(self):
@@ -302,6 +331,9 @@ class Front:
                 writer.close()
 
     async def _serve(self, key, reader, writer):
+        if not self._ip_allowed(writer.get_extra_info("peername")):
+            self.allowlist_blocked += 1
+            return
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), self.limits.header)
         except asyncio.LimitOverrunError:

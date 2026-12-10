@@ -1,7 +1,7 @@
 //! Drawing. Structured Ratatui layouts and semantic widgets (`Tabs`, `Table`,
 //! `Scrollbar`, `Block`, `Paragraph`) driven by pure formatting helpers.
 
-use crate::app::{App, LiveSort, NodeSort, Overlay, PortSort, Screen};
+use crate::app::{App, EgressFocus, EgressModal, LiveSort, NodeSort, Overlay, PortSort, Screen};
 use crate::format::{self, NodeField, PortField, GAP, MARKER};
 use crate::input::{InputField, PickerState};
 use crate::model::{PortRow, ProbeRow};
@@ -167,6 +167,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 input,
                 ..
             } => render_prompt(frame, &theme, canvas, title, lines, prompt, input),
+            Overlay::Egress(modal) => render_egress_modal(frame, &theme, canvas, modal),
             Overlay::Reveal { title, body } => render_reveal(frame, &theme, canvas, title, body),
             _ => {}
         }
@@ -1509,14 +1510,38 @@ fn render_settings(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .enumerate()
         .map(|(index, (key, value))| {
             let selected = index == app.selected;
-            let val_text = match value {
-                serde_json::Value::String(text) => text.clone(),
-                other => other.to_string(),
+            let val_text = if key == "allow_from" {
+                let total = app.allow_entries.len();
+                let active = app.allow_entries.iter().filter(|e| e.enabled).count();
+                if total > 0 {
+                    format!("{active}/{total} active (enter)")
+                } else if let serde_json::Value::Array(items) = value {
+                    if items.is_empty() {
+                        "open (enter to add)".to_string()
+                    } else {
+                        format!("{} active (enter)", items.len())
+                    }
+                } else {
+                    "open (enter to add)".to_string()
+                }
+            } else {
+                match value {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                }
             };
-            let val_style = match value {
-                serde_json::Value::Bool(true) => theme.ok(),
-                serde_json::Value::Bool(false) => theme.warn(),
-                _ => Style::default(),
+            let val_style = if key == "allow_from" {
+                if app.allow_enforced {
+                    theme.ok()
+                } else {
+                    theme.accent()
+                }
+            } else {
+                match value {
+                    serde_json::Value::Bool(true) => theme.ok(),
+                    serde_json::Value::Bool(false) => theme.warn(),
+                    _ => Style::default(),
+                }
             };
             let mut cells = vec![
                 Cell::from(Span::styled(
@@ -1578,36 +1603,112 @@ fn render_settings(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 }
 
 fn render_firewall(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
-    if app.firewall.is_empty() {
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .split(area);
+
+    let total_entries = app.allow_entries.len();
+    let active_entries = app.allow_entries.iter().filter(|e| e.enabled).count();
+    let status_line = if total_entries == 0 {
+        format!(
+            "  egress allowlist: open (auth-only) · ports {}-{} · press a to add an IP",
+            app.allow_range[0], app.allow_range[1]
+        )
+    } else if active_entries == 0 {
+        format!(
+            "  egress allowlist: 0/{total_entries} active (paused — non-loopback blocked) · ports {}-{}",
+            app.allow_range[0], app.allow_range[1]
+        )
+    } else {
+        format!(
+            "  egress allowlist: {active_entries}/{total_entries} active · front enforced · ports {}-{}",
+            app.allow_range[0], app.allow_range[1]
+        )
+    };
+    let status_style = if total_entries == 0 {
+        theme.dim()
+    } else if active_entries == 0 {
+        theme.warn()
+    } else {
+        theme.ok()
+    };
+    frame.render_widget(
+        Paragraph::new(maybe_ascii(
+            Line::from(Span::styled(status_line, status_style)),
+            theme.ascii,
+        )),
+        chunks[0],
+    );
+
+    if app.allow_entries.is_empty() && app.firewall.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "  no ports assigned yet",
+                "  no egress IPs or rules yet — press a to add an allowed IP",
                 theme.dim(),
             ))),
-            area,
+            chunks[1],
         );
         return;
     }
 
-    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(area);
-    let avail = chunks[0].width.saturating_sub(MARKER as u16 + 2) as usize;
-    let table_rows: Vec<Row> = app
-        .firewall
-        .iter()
-        .enumerate()
-        .map(|(index, rule)| {
-            let style = if index == app.selected {
-                theme.strong()
-            } else {
-                Style::default()
-            };
+    let avail = chunks[1].width.saturating_sub(MARKER as u16 + 2) as usize;
+    let check_on = if theme.ascii { "[x]" } else { "[✓]" };
+    let check_off = "[ ]";
+    let mut table_rows: Vec<Row> = Vec::with_capacity(app.allow_entries.len() + app.firewall.len());
+
+    for (index, entry) in app.allow_entries.iter().enumerate() {
+        let selected = index == app.selected;
+        let box_span = if entry.enabled {
+            Span::styled(check_on, theme.ok())
+        } else {
+            Span::styled(check_off, theme.warn())
+        };
+        let ip_style = if selected {
+            theme.strong()
+        } else if entry.enabled {
+            Style::default()
+        } else {
+            theme.dim()
+        };
+        let mut spans = vec![
+            box_span,
+            Span::raw("  "),
+            Span::styled(entry.ip.clone(), ip_style),
+        ];
+        if !entry.label.is_empty() {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(entry.label.clone(), theme.dim()));
+        }
+        if !entry.enabled {
+            spans.push(Span::styled("  (paused)", theme.warn()));
+        }
+        table_rows.push(
+            Row::new(vec![Cell::from(maybe_ascii(
+                Line::from(spans),
+                theme.ascii,
+            ))])
+            .height(1),
+        );
+    }
+
+    for (idx, rule) in app.firewall.iter().enumerate() {
+        let row_idx = app.allow_entries.len() + idx;
+        let style = if row_idx == app.selected {
+            theme.strong()
+        } else {
+            theme.dim()
+        };
+        table_rows.push(
             Row::new(vec![Cell::from(Line::from(Span::styled(
                 format::fit(rule, avail, theme.ascii),
                 style,
             )))])
-            .height(1)
-        })
-        .collect();
+            .height(1),
+        );
+    }
 
     let table = Table::new(table_rows, [Constraint::Fill(1)])
         .highlight_symbol(Span::styled(theme.marker(), theme.accent()))
@@ -1617,23 +1718,29 @@ fn render_firewall(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     *state.offset_mut() = app.offset;
 
     let inner = Rect {
-        x: chunks[0].x,
-        y: chunks[0].y,
-        width: chunks[0].width.saturating_sub(1),
-        height: chunks[0].height,
+        x: chunks[1].x,
+        y: chunks[1].y,
+        width: chunks[1].width.saturating_sub(1),
+        height: chunks[1].height,
     };
     frame.render_stateful_widget(table, inner, &mut state);
-    render_scrollbar(frame, theme, chunks[0], app.firewall.len(), app.offset);
+    render_scrollbar(
+        frame,
+        theme,
+        chunks[1],
+        app.allow_entries.len() + app.firewall.len(),
+        app.offset,
+    );
 
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
-                "  applying this is privileged: run it yourself (press c to copy)",
+                "  changes auto-enforce in relayd-front and sync tagged ufw rules when run as root",
                 theme.dim(),
             )),
         ]),
-        chunks[1],
+        chunks[2],
     );
 }
 
@@ -1940,6 +2047,173 @@ fn render_prompt(
         theme.dim(),
     )));
     render_box(frame, theme, rect, title, lines, true);
+}
+
+fn render_egress_modal(frame: &mut Frame, theme: &Theme, area: Rect, modal: &EgressModal) {
+    let total = modal.entries.len();
+    let active = modal.active_count();
+    let visible = 6usize.min(total.max(1));
+    let start = if modal.selected < visible {
+        0
+    } else {
+        modal.selected + 1 - visible
+    };
+
+    let width = ((area.width as usize * 75) / 100)
+        .clamp(54, 78)
+        .min(area.width as usize) as u16;
+    let extra_err = usize::from(modal.error.is_some());
+    // 2 borders + visible rows + divider + 2 form lines + err + divider + footer
+    let height = (visible + 7 + extra_err).min(area.height as usize) as u16;
+    let rect = centered(area, width, height);
+    let inner_w = rect.width.saturating_sub(2) as usize;
+
+    let check_on = if theme.ascii { "[x]" } else { "[✓]" };
+    let check_off = "[ ]";
+    let mut lines: Vec<Line> = Vec::with_capacity(visible + 6);
+
+    if modal.entries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  no egress IPs yet (currently open to any valid credential)",
+            theme.dim(),
+        )));
+    } else {
+        for (pos, entry) in modal.entries.iter().enumerate().skip(start).take(visible) {
+            let selected = modal.focus == EgressFocus::List && pos == modal.selected;
+            let marker = if selected { theme.marker() } else { "  " };
+            let box_span = if entry.enabled {
+                Span::styled(check_on, theme.ok())
+            } else {
+                Span::styled(check_off, theme.warn())
+            };
+            let ip_text = format::pad(&entry.ip, 22, theme.ascii);
+            let ip_style = if selected {
+                theme.accent().add_modifier(Modifier::BOLD)
+            } else if entry.enabled {
+                Style::default()
+            } else {
+                theme.dim()
+            };
+            let mut spans = vec![
+                Span::styled(format!(" {marker}"), theme.accent()),
+                box_span,
+                Span::raw("  "),
+                Span::styled(ip_text, ip_style),
+            ];
+            let used = 3 + 3 + 2 + 22;
+            let rem = inner_w.saturating_sub(used + 2);
+            if !entry.label.is_empty() && rem > 0 {
+                let tag = if entry.enabled {
+                    entry.label.clone()
+                } else {
+                    format!("{} (paused)", entry.label)
+                };
+                spans.push(Span::styled(
+                    format::fit(&tag, rem, theme.ascii),
+                    if entry.enabled {
+                        theme.dim()
+                    } else {
+                        theme.warn()
+                    },
+                ));
+            } else if !entry.enabled && rem > 0 {
+                spans.push(Span::styled("(paused)", theme.warn()));
+            }
+            lines.push(maybe_ascii(Line::from(spans), theme.ascii));
+        }
+    }
+
+    lines.push(Line::from(Span::styled(
+        theme.rule().repeat(inner_w),
+        theme.dim(),
+    )));
+
+    let ip_focused = modal.focus == EgressFocus::IpInput;
+    let label_focused = modal.focus == EgressFocus::LabelInput;
+    let ip_prefix = "  + IP / CIDR : ";
+    let label_prefix = "    Label     : ";
+    let field_w = inner_w.saturating_sub(ip_prefix.len() + 2);
+
+    let mut ip_spans = vec![Span::styled(
+        ip_prefix,
+        if ip_focused {
+            theme.accent().add_modifier(Modifier::BOLD)
+        } else {
+            theme.dim()
+        },
+    )];
+    if ip_focused {
+        ip_spans.extend(render_input_spans(&modal.ip_input, theme, field_w));
+    } else if modal.ip_input.text().is_empty() {
+        ip_spans.push(Span::styled("press a to add an IP or CIDR", theme.dim()));
+    } else {
+        ip_spans.push(Span::raw(format::fit(
+            modal.ip_input.text(),
+            field_w,
+            theme.ascii,
+        )));
+    }
+    lines.push(maybe_ascii(Line::from(ip_spans), theme.ascii));
+
+    let mut label_spans = vec![Span::styled(
+        label_prefix,
+        if label_focused {
+            theme.accent().add_modifier(Modifier::BOLD)
+        } else {
+            theme.dim()
+        },
+    )];
+    if label_focused {
+        label_spans.extend(render_input_spans(&modal.label_input, theme, field_w));
+    } else if modal.label_input.text().is_empty() {
+        label_spans.push(Span::styled("optional note (e.g. aws-prod)", theme.dim()));
+    } else {
+        label_spans.push(Span::raw(format::fit(
+            modal.label_input.text(),
+            field_w,
+            theme.ascii,
+        )));
+    }
+    lines.push(maybe_ascii(Line::from(label_spans), theme.ascii));
+
+    if let Some(err) = &modal.error {
+        lines.push(maybe_ascii(
+            Line::from(Span::styled(
+                format!(
+                    "  ! {}",
+                    format::fit(err, inner_w.saturating_sub(5), theme.ascii)
+                ),
+                theme.bad(),
+            )),
+            theme.ascii,
+        ));
+    }
+
+    lines.push(Line::from(Span::styled(
+        theme.rule().repeat(inner_w),
+        theme.dim(),
+    )));
+
+    let hint = match modal.focus {
+        EgressFocus::List => "  space toggle   a add   d delete   esc close  (applies live)",
+        EgressFocus::IpInput | EgressFocus::LabelInput => {
+            "  enter add & allow   tab next field   esc back"
+        }
+    };
+    lines.push(maybe_ascii(
+        Line::from(Span::styled(
+            format::fit(hint, inner_w.saturating_sub(1), theme.ascii),
+            theme.dim(),
+        )),
+        theme.ascii,
+    ));
+
+    let title = if total == 0 {
+        "egress ip allowlist (open)".to_string()
+    } else {
+        format!("egress ip allowlist ({active}/{total} active)")
+    };
+    render_box(frame, theme, rect, &title, lines, false);
 }
 
 fn render_help(frame: &mut Frame, theme: &Theme, area: Rect) {
