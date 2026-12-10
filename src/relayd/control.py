@@ -76,14 +76,23 @@ class ControlServer:
         self.server = None
 
     async def start(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(self.path)
-        # A bootstrap request carries a whole panel export (~200 KB), so the
-        # stream limit must sit well above the 64 KiB default.
-        self.server = await asyncio.start_unix_server(
-            self._handle, path=str(self.path), limit=REQUEST_LIMIT
-        )
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # Any failure here is tolerated: if the directory is read-only the
+            # bind below reports it with a message that names the real cause.
+            with contextlib.suppress(OSError):
+                os.unlink(self.path)
+            # A bootstrap request carries a whole panel export (~200 KB), so the
+            # stream limit must sit well above the 64 KiB default.
+            self.server = await asyncio.start_unix_server(
+                self._handle, path=str(self.path), limit=REQUEST_LIMIT
+            )
+        except OSError as exc:
+            raise ControlError(
+                f"cannot create the control socket at {self.path}: {exc}. "
+                "Under systemd, ProtectSystem=strict makes the parent directory "
+                "read-only unless the unit lists it in ReadWritePaths."
+            ) from None
         with contextlib.suppress(OSError):
             os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
         return self
@@ -95,7 +104,7 @@ class ControlServer:
         server.close()
         with contextlib.suppress(Exception):
             await server.wait_closed()
-        with contextlib.suppress(FileNotFoundError):
+        with contextlib.suppress(OSError):
             os.unlink(self.path)
 
     async def _handle(self, reader, writer):

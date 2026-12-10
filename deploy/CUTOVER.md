@@ -46,14 +46,16 @@ bind those ports during bootstrap.
 ```sh
 systemctl stop keycash-forwarder
 
-export PYTHONPATH=/opt/relayd/src
-python3 -m relayctl --socket /run/relayd.sock bootstrap \
-  --ss    /root/ss_embedded.json \
-  --source /root/1s-vpn_creeb_vless_vmess.json \
+relayctl bootstrap \
+  --ss    /root/ss.json \
+  --source /root/panel.json \
   --reality 13 \
   --allow-from 35.94.50.168 \
   --public-host <droplet-public-ip>
 ```
+
+`setup.sh` installs `/usr/local/bin/relayctl` — a wrapper that sets
+`PYTHONPATH` and `RELAYD_SOCKET` — so these commands work from any directory.
 
 What it does, in order: parse and dedupe both files (XHTTP links are skipped
 with a counted reason, not silently dropped), render and `sing-box check` the
@@ -70,8 +72,8 @@ If a port fails to bind, that port is logged and skipped; the rest keep serving.
 ## 3. Verify before the app sees it
 
 ```sh
-python3 -m relayctl --socket /run/relayd.sock ports
-python3 -m relayctl --socket /run/relayd.sock test --chain
+relayctl ports
+relayctl test --chain
 python3 /opt/relayd/scripts/verify.py --socket /run/relayd.sock \
   --user keycash --password "$(sed -n 's/^RELAYD_PASSWORD=//p' /etc/relayd/relayd.env)"
 ```
@@ -88,7 +90,7 @@ engine memory. Measured: swap in 27-32 ms, 32 concurrent-sampled requests,
 ## 4. Point the app at the pool
 
 ```sh
-python3 -m relayctl --socket /run/relayd.sock export
+relayctl export
 ```
 
 Compare the first twelve lines with the `proxies.txt` the app uses today. They
@@ -100,7 +102,7 @@ Then add the thirteen new lines. Use Settings -> Proxies -> Check.
 ## 5. Firewall
 
 ```sh
-python3 -m relayctl --socket /run/relayd.sock firewall
+relayctl firewall
 ```
 
 Apply the printed `ufw` range rule and the same `4001-4100 TCP` range in the

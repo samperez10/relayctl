@@ -76,6 +76,35 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["code"], "bad_request")
         writer.close()
 
+    async def test_read_only_socket_directory_names_the_cause(self):
+        from unittest import mock
+
+        path = Path(self.folder.name) / "ro" / "relayd.sock"
+        server = ControlServer(path, FakeService())
+        with mock.patch(
+            "asyncio.start_unix_server",
+            side_effect=OSError(30, "Read-only file system"),
+        ):
+            with self.assertRaises(ControlError) as caught:
+                await server.start()
+        message = str(caught.exception)
+        self.assertIn("Read-only file system", message)
+        self.assertIn("ReadWritePaths", message)
+
+    async def test_unlink_failure_does_not_abort_startup(self):
+        from unittest import mock
+
+        fresh = Path(self.folder.name) / "fresh.sock"
+        with mock.patch(
+            "relayd.control.os.unlink", side_effect=OSError(30, "Read-only file system")
+        ):
+            server = await ControlServer(fresh, FakeService()).start()
+        self.addAsyncCleanup(server.stop)
+        client = ControlClient(fresh, timeout=5)
+        self.assertEqual(
+            (await __import__("asyncio").to_thread(client.call, "status"))["slots"], 2
+        )
+
     async def test_settings_changes_are_forwarded(self):
         result = await self.call("settings.set", probe_interval=30)
         self.assertEqual(result["changes"], {"probe_interval": 30})

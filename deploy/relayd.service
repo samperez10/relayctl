@@ -21,7 +21,9 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/etc/relayd
+# /run is read-only under ProtectSystem=strict, and the control socket lives
+# there. Without this line the daemon dies at startup with EROFS.
+ReadWritePaths=/etc/relayd /run
 
 [Install]
 WantedBy=multi-user.target

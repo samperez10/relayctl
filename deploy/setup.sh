@@ -114,6 +114,13 @@ cp -a "$ROOT/src" "$PREFIX/"
 cp -a "$ROOT/scripts" "$PREFIX/"
 install -d -m 0700 "$CONF"
 
+echo "== relayctl command"
+cat > /usr/local/bin/relayctl <<WRAPPER
+#!/bin/sh
+RELAYD_SOCKET=/run/relayd.sock PYTHONPATH=$PREFIX/src exec $PYTHON -m relayctl "\$@"
+WRAPPER
+chmod 0755 /usr/local/bin/relayctl
+
 echo "== credentials"
 ENV_FILE="$CONF/relayd.env"
 PASSWORD="${RELAYD_PASSWORD:-}"

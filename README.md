@@ -41,7 +41,7 @@ On Termux against the real 109-node inventory (12 Shadowsocks + 97 Reality):
 | Hot swap while traffic flows | 27-32 ms, 32 requests sampled, 0 failures, same engine pid |
 | Engine memory, 109 outbounds + 100 selectors + 100 inbounds | 59.5 MB |
 | Cold boot of 100 listeners | ~100 ms |
-| Unit tests | 107 |
+| Unit tests | 124 |
 
 Two behaviours that shaped the design were verified against sing-box 1.14.8:
 
@@ -92,9 +92,9 @@ bash deploy/setup.sh --ss ss_embedded.json --source panel.json \
   --reality 13 --allow-from <app-egress-ip> --public-host <relay-ip>
 ```
 
-Then follow `deploy/CUTOVER.md`. It includes the ordering that avoids a port
-collision with an existing forwarder, the verification gates, and a five-second
-rollback.
+It installs `/usr/local/bin/relayctl`, so the commands below work as written on
+the host. Then follow `deploy/CUTOVER.md` for the ordering, the verification
+gates, and the rollback.
 
 On a host reporting 900 MB of RAM or less with no swap, `setup.sh` adds a 1 GB
 swapfile and sets `vm.swappiness=10` before the engine starts, so the config
@@ -157,7 +157,7 @@ src/relayd/
 src/relayctl/     CLI and menu
 scripts/verify.py acceptance check
 deploy/           unit, setup, cutover, examples
-tests/            107 unit tests + fakes (no network required)
+tests/            124 unit tests + fakes (no network required)
 ```
 
 ## Design notes
