@@ -1,0 +1,722 @@
+"""Daemon service: the one place that owns inventory, assignments and processes.
+
+Everything mutating goes through this object, which is what keeps the slot
+table single-writer. Read-only paths (export, firewall) also live here so the
+CLI and the menu cannot drift apart.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import random
+import time
+from pathlib import Path
+
+from . import VERSION
+from .engines.singbox import SingboxEngine
+from .errors import EngineError, RelayError, SlotError
+from .front import Credential, Front, Limits
+from .nodes import Registry
+from .prober import chain as chain_probe
+from .prober import exit_ip, liveness
+from .slots import PUBLIC_HIGH, PUBLIC_LOW, SOCKS_HIGH, SOCKS_LOW, SlotTable
+from .state import Settings, State, StateStore, StatsStore
+
+LOG = logging.getLogger("relayd")
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+class Service:
+    def __init__(self, root, *, binary="sing-box", api_port=None, credential=None, limits=None):
+        self.root = Path(root)
+        self.binary = str(binary)
+        self.api_port = api_port
+        self.credential = credential or Credential()
+        self.limits = limits
+        self.registry = Registry(self.root / "nodes.json")
+        self.store = StateStore(self.root / "state.json")
+        self.stats = StatsStore(self.root / "stats.json")
+        self.state = State()
+        self.settings = self.state.settings
+        self.table = None
+        self.engine = None
+        self.front = None
+        self._engine_ids = set()
+        self._lock = asyncio.Lock()
+        self._monitor = None
+        self._started = 0.0
+        self._last_chain = 0.0
+        self._swaps = []
+        self._rounds = 0
+
+    # -- lifecycle ----------------------------------------------------------
+
+    async def start(self):
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.registry.load()
+        self.state = self.store.load()
+        self.settings = self.state.settings
+        self.stats.load()
+        if self.api_port:
+            self.settings.api_port = int(self.api_port)
+        if not self.credential.enabled and self.settings.bind_ip not in LOOPBACK:
+            raise RelayError(
+                "refusing to expose an unauthenticated proxy on "
+                f"{self.settings.bind_ip}; set RELAYD_PASSWORD or --password"
+            )
+        self.table = SlotTable(self.state, self.registry, self.stats, self.settings)
+        self.table.validate()
+        self.engine = SingboxEngine(
+            self.binary,
+            self.root / "engine.json",
+            api_port=self.settings.api_port,
+            log_path=self.root / "engine.log",
+        )
+        self.front = Front(self.credential, self._limits(), on_tunnel=self._tunnel)
+        await self._apply_engine(initial=True)
+        self._started = time.time()
+        self._monitor = asyncio.create_task(self._monitor_loop(), name="relayd-monitor")
+        LOG.warning(
+            "relayd %s: %d slots, %d nodes in the engine, engine api :%d",
+            VERSION,
+            len(self.state.slots),
+            len(self._engine_ids),
+            self.settings.api_port,
+        )
+        return self
+
+    async def stop(self):
+        monitor, self._monitor = self._monitor, None
+        if monitor is not None:
+            monitor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await monitor
+        if self.front is not None:
+            await self.front.drain(2.0)
+        if self.engine is not None:
+            await self.engine.stop()
+        self._save_stats()
+        LOG.warning("relayd stopped")
+
+    def _limits(self):
+        settings = self.settings
+        if self.limits is not None:
+            return self.limits
+        return Limits(
+            global_cap=settings.global_cap,
+            per_slot_cap=settings.per_slot_cap,
+            dial=min(6.0, settings.timeout),
+            header=settings.timeout,
+        )
+
+    def _probe_host(self):
+        bind = self.settings.bind_ip
+        return "127.0.0.1" if bind in ("0.0.0.0", "::", "") else bind
+
+    # -- engine and front reconciliation ------------------------------------
+
+    def _select_nodes(self, extra=()):
+        assigned = {slot.node_id for slot in self.state.slots}
+        wanted = set(extra) | assigned
+
+        def score(node):
+            return 0 if node.id in wanted else 1, -self.table.score(node), node.label.lower()
+
+        nodes = [node for node in self.registry.nodes() if node.enabled]
+        nodes.sort(key=score)
+        limit = max(self.settings.max_outbounds, len(wanted))
+        return nodes[:limit]
+
+    async def _apply_engine(self, *, initial=False, extra=()):
+        async with self._lock:
+            nodes = self._select_nodes(extra)
+            if not nodes:
+                await self.engine.stop()
+                self._engine_ids = set()
+                if self.front is not None:
+                    await self.front.stop_accepting()
+                self._save_state()
+                return
+            render = self.engine.render(nodes, self.state.slots)
+            self.engine.write(render)
+            await asyncio.to_thread(self.engine.check)
+            if not initial and self.front is not None:
+                await self.front.drain(self.settings.drain_grace)
+            await self.engine.stop()
+            await self.engine.start()
+            self._engine_ids = {node.id for node in nodes}
+            await self._bind_front()
+            self._save_state()
+
+    async def _bind_front(self):
+        routes = {(slot.bind_ip, slot.port): slot.socks_port for slot in self.state.slots}
+        await self.front.rebind(routes)
+        for (host, port), reason in self.front.failed.items():
+            LOG.error("could not bind %s:%s (%s); the rest keeps serving", host, port, reason)
+
+    def _save_state(self):
+        with self.store.locked():
+            self.store.save(self.state)
+
+    def _save_stats(self):
+        with contextlib.suppress(OSError):
+            self.stats.save()
+
+    def _tunnel(self, port, peer, host, target_port):
+        address = peer[0] if peer else "?"
+        LOG.info("tunnel %s -> %s:%s on %s", address, host, target_port, port)
+
+    # -- status -------------------------------------------------------------
+
+    def status(self):
+        return {
+            "version": VERSION,
+            "pid": os.getpid(),
+            "uptime_s": int(time.time() - self._started) if self._started else 0,
+            "root": str(self.root),
+            "nodes": len(self.registry.nodes()),
+            "slots": len(self.state.slots),
+            "engine": {
+                "running": bool(self.engine and self.engine.running),
+                "binary": self.binary,
+                "api_port": self.settings.api_port,
+                "outbounds": len(self._engine_ids),
+                "pid": self.engine.pid if self.engine else None,
+            },
+            "front": {
+                "bind_ip": self.settings.bind_ip,
+                "ports": self.front.ports if self.front else [],
+                "tunnels": self.front.tunnels if self.front else 0,
+                "authenticated": self.credential.enabled,
+            },
+            "public_host": self.settings.public_host,
+            "rounds": self._rounds,
+            "recent_swaps": list(self._swaps[-10:]),
+        }
+
+    def _row(self, slot):
+        node = self.registry.get(slot.node_id)
+        health = self.stats.health(node.fingerprint)
+        used = {item.node_id for item in self.state.slots}
+        backups = [
+            candidate.id
+            for candidate in self.table.rank(
+                tier=node.tier, exclude=used, bind_ip=slot.bind_ip, limit=3
+            )
+        ]
+        return {
+            "port": slot.port,
+            "bind_ip": slot.bind_ip,
+            "socks_port": slot.socks_port,
+            "node": node.id,
+            "label": node.label,
+            "tier": node.tier,
+            "scheme": node.scheme,
+            "server": node.server,
+            "exit_ip": health.exit_ip,
+            "latency_ms": health.latency_ms,
+            "chain_ok": health.chain_ok,
+            "chain_ms": health.chain_ms,
+            "failures": health.failures,
+            "healthy": bool(health.last_ok and not health.quarantined()),
+            "pinned": slot.pinned,
+            "bound": bool(self.front and (slot.bind_ip, slot.port) in self.front.bound),
+            "backups": backups,
+        }
+
+    def ports(self):
+        return [self._row(slot) for slot in self.table.slots()]
+
+    def nodes(self, tier=None):
+        now = time.time()
+        rows = []
+        assigned = {slot.node_id for slot in self.state.slots}
+        for node in sorted(self.registry.nodes(), key=lambda n: (n.tier, n.label.lower())):
+            if tier and node.tier != tier:
+                continue
+            health = self.stats.health(node.fingerprint)
+            rows.append(
+                {
+                    "id": node.id,
+                    "label": node.label,
+                    "tier": node.tier,
+                    "scheme": node.scheme,
+                    "server": node.server,
+                    "port": node.port,
+                    "enabled": node.enabled,
+                    "assigned": node.id in assigned,
+                    "in_engine": node.id in self._engine_ids,
+                    "latency_ms": health.latency_ms,
+                    "exit_ip": health.exit_ip,
+                    "last_ok": health.last_ok,
+                    "failures": health.failures,
+                    "quarantined": health.quarantined(now),
+                    "score": round(self.table.score(node), 1),
+                    "chain_ok": health.chain_ok,
+                }
+            )
+        return rows
+
+    # -- inventory operations ----------------------------------------------
+
+    async def node_add(self, uri, tier="custom", label=None):
+        node, created = self.registry.add_uri(uri, tier=tier, label=label, source="relayctl")
+        if not created:
+            return {"created": False, "node": node.id, "label": node.label, "tier": node.tier}
+        self.registry.save()
+        await self._apply_engine(extra={node.id})
+        result = await self._probe_ids([node.id])
+        ok = bool(result.get(node.id, {}).get("ok"))
+        if not ok:
+            self.registry.set_enabled(node.id, False)
+            self.registry.save()
+            await self._apply_engine()
+        return {
+            "created": True,
+            "node": node.id,
+            "label": node.label,
+            "tier": node.tier,
+            "enabled": ok,
+            "probe": result.get(node.id, {}),
+        }
+
+    async def node_import(self, payload, source="relayctl", dry_run=False):
+        report = self.registry.import_payload(payload, source=source, dry_run=dry_run)
+        output = report.as_dict()
+        if dry_run or not report.added:
+            return output
+        self.registry.save()
+        ids = [node.id for node in report.added]
+        await self._apply_engine(extra=set(ids))
+        results = await self._probe_ids(ids)
+        dead = [node_id for node_id in ids if not results.get(node_id, {}).get("ok")]
+        for node_id in dead:
+            self.registry.set_enabled(node_id, False)
+        self.registry.save()
+        if dead:
+            await self._apply_engine()
+        output["dead"] = dead
+        output["probed"] = len(results)
+        return output
+
+    async def node_remove(self, node_id):
+        used = [slot.port for slot in self.state.slots if slot.node_id == node_id]
+        if used:
+            raise SlotError(
+                f"node {node_id} still serves port(s) {used}; remove those slots first"
+            )
+        node = self.registry.remove(node_id)
+        self.registry.save()
+        if node_id in self._engine_ids:
+            await self._apply_engine()
+        return {"removed": node.id, "label": node.label}
+
+    async def node_enable(self, node_id, enabled=True):
+        node = self.registry.set_enabled(node_id, enabled)
+        self.registry.save()
+        await self._apply_engine(extra={node.id} if enabled else ())
+        return {"node": node.id, "enabled": node.enabled}
+
+    async def node_probe(self, node_ids=None):
+        ids = node_ids or [node.id for node in self.registry.nodes() if node.enabled]
+        missing = [node_id for node_id in ids if node_id not in self._engine_ids]
+        if missing:
+            await self._apply_engine(extra=set(missing))
+        return await self._probe_ids(ids)
+
+    # -- slot operations ----------------------------------------------------
+
+    async def slot_add(self, port, node_id, pinned=False, bind_ip=None):
+        node = self.registry.get(node_id)
+        slot = self.table.add(port, node_id, bind_ip=bind_ip, pinned=pinned)
+        self._save_state()
+        if node.id not in self._engine_ids:
+            await self._apply_engine(extra={node.id})
+        else:
+            await self.front.bind(slot.bind_ip, slot.port, slot.socks_port)
+            selector = self.engine.last_render.selectors[slot.socks_port]
+            await self.engine.set_selector(selector, node.tag)
+        return self._row(slot)
+
+    async def slot_remove(self, port, bind_ip=None):
+        slot = self.table.remove(port, bind_ip)
+        await self.front.unbind(slot.bind_ip, slot.port)
+        self._save_state()
+        return {"port": slot.port, "node": slot.node_id}
+
+    async def slot_swap(self, port, node_id, force=False, bind_ip=None):
+        node = self.registry.get(node_id)
+        if node.id not in self._engine_ids:
+            swap = self.table.swap(port, node_id, force=force, bind_ip=bind_ip)
+            self._save_state()
+            await self._apply_engine(extra={node.id})
+            return swap.as_dict()
+        slot = self.table.require(port, bind_ip)
+        swap = self.table.swap(port, node_id, force=force, bind_ip=bind_ip)
+        self._save_state()
+        if swap.old_id != swap.new_id:
+            selector = self.engine.last_render.selectors[slot.socks_port]
+            await self.engine.set_selector(selector, node.tag)
+        result = swap.as_dict()
+        result["socks_port"] = slot.socks_port
+        return result
+
+    # -- probes -------------------------------------------------------------
+
+    async def _probe_ids(self, ids):
+        if not ids:
+            return {}
+        free = [
+            port
+            for port in range(SOCKS_LOW, SOCKS_HIGH + 1)
+            if port not in {slot.socks_port for slot in self.state.slots}
+        ]
+        tags = self.engine.last_render.node_tags if self.engine.last_render else {}
+        results = {}
+        batch = max(1, min(len(free), 12))
+        for start in range(0, len(ids), batch):
+            chunk = [node_id for node_id in ids[start : start + batch] if node_id in tags]
+            pairs = list(zip(chunk, free[: len(chunk)]))
+            await asyncio.gather(*(self._probe_one(node_id, port, results) for node_id, port in pairs))
+        for node_id in ids:
+            if node_id not in results:
+                results[node_id] = {"ok": False, "error": "node is not in the engine"}
+        self._save_stats()
+        return results
+
+    async def _probe_one(self, node_id, socks_port, results):
+        selector = self.engine.last_render.selectors[socks_port]
+        tag = self.engine.last_render.node_tags[node_id]
+        node = self.registry.get(node_id)
+        previous = None
+        try:
+            with contextlib.suppress(EngineError):
+                previous = (await self.engine.selector(selector)).get("now")
+            await self.engine.set_selector(selector, tag)
+            latency = await liveness(
+                socks_port, self.settings.probe_url, timeout=self.settings.timeout
+            )
+            address = ""
+            with contextlib.suppress(RelayError, OSError, asyncio.TimeoutError):
+                address = await exit_ip(socks_port, timeout=self.settings.timeout)
+            self.stats.success(node.fingerprint, latency_ms=latency, exit_ip=address)
+            results[node_id] = {"ok": True, "latency_ms": latency, "exit_ip": address}
+        except (RelayError, OSError, asyncio.TimeoutError) as exc:
+            self.stats.failure(
+                node.fingerprint,
+                error=str(exc),
+                threshold=self.settings.failures,
+                cooldown=self.settings.cooldown,
+            )
+            results[node_id] = {"ok": False, "error": str(exc)[:160]}
+        finally:
+            if previous:
+                with contextlib.suppress(EngineError):
+                    await self.engine.set_selector(selector, previous)
+
+    async def probe_all(self, include_chain=False):
+        rows = self.table.slots()
+        semaphore = asyncio.Semaphore(6)
+
+        async def one(slot):
+            async with semaphore:
+                node = self.registry.get(slot.node_id)
+                try:
+                    latency = await liveness(
+                        slot.socks_port, self.settings.probe_url, timeout=self.settings.timeout
+                    )
+                    self.stats.success(node.fingerprint, latency_ms=latency)
+                    result = {"ok": True, "latency_ms": latency}
+                    with contextlib.suppress(RelayError, OSError, asyncio.TimeoutError):
+                        address = await exit_ip(slot.socks_port, timeout=self.settings.timeout)
+                        self.stats.set(node.fingerprint, exit_ip=address)
+                        result["exit_ip"] = address
+                except (RelayError, OSError, asyncio.TimeoutError) as exc:
+                    self.stats.failure(
+                        node.fingerprint,
+                        error=str(exc),
+                        threshold=self.settings.failures,
+                        cooldown=self.settings.cooldown,
+                    )
+                    result = {"ok": False, "error": str(exc)[:160]}
+                if include_chain:
+                    probe = await self._chain_one(slot)
+                    result["chain"] = {
+                        "status": probe.status,
+                        "ok": probe.ok,
+                        "ms": probe.ms,
+                        "markers": probe.markers_ok,
+                        "blocked": probe.blocked,
+                        "error": probe.error,
+                    }
+                return slot.port, result
+
+        pairs = await asyncio.gather(*(one(slot) for slot in rows))
+        self._save_stats()
+        return {str(port): result for port, result in pairs}
+
+    async def _chain_one(self, slot):
+        result = await chain_probe(
+            slot.port,
+            self.settings,
+            user=self.credential.user,
+            password=self.credential.password,
+        )
+        node = self.registry.get(slot.node_id)
+        self.stats.set(
+            node.fingerprint,
+            chain_ok=bool(result.ok),
+            chain_ms=float(result.ms) if result.ms else None,
+        )
+        return result
+
+    async def chain_test(self, ports=None):
+        wanted = set(ports or [])
+        rows = [slot for slot in self.table.slots() if not wanted or slot.port in wanted]
+        semaphore = asyncio.Semaphore(4)
+
+        async def one(slot):
+            async with semaphore:
+                probe = await self._chain_one(slot)
+                return slot.port, {
+                    "status": probe.status,
+                    "ok": probe.ok,
+                    "ms": probe.ms,
+                    "size": probe.size,
+                    "markers": probe.markers_ok,
+                    "blocked": probe.blocked,
+                    "error": probe.error,
+                }
+
+        pairs = await asyncio.gather(*(one(slot) for slot in rows))
+        self._save_stats()
+        return {str(port): result for port, result in pairs}
+
+    # -- settings -----------------------------------------------------------
+
+    def settings_get(self):
+        return self.settings.to_dict()
+
+    def settings_set(self, **changes):
+        payload = {**self.settings.to_dict(), **changes}
+        updated = Settings.from_dict(payload)
+        restart = updated.api_port != self.settings.api_port or updated.bind_ip != self.settings.bind_ip
+        self.state.settings = updated
+        self.settings = updated
+        self.table.settings = updated
+        self._save_state()
+        output = updated.to_dict()
+        output["restart_required"] = restart
+        return output
+
+    # -- export and firewall ------------------------------------------------
+
+    def export(self, host=None):
+        host = host or self.settings.public_host
+        if not host:
+            raise RelayError(
+                "no public host configured; set it with "
+                "`relayctl settings set public_host <ip>` or pass --host"
+            )
+        if not self.credential.enabled:
+            raise RelayError("no proxy password configured; refusing to export open proxy lines")
+        lines = [
+            f"{host}:{slot.port}:{self.credential.user}:{self.credential.password}"
+            for slot in self.table.slots()
+        ]
+        return "\n".join(lines) + ("\n" if lines else "")
+
+    def firewall(self):
+        ports = sorted(slot.port for slot in self.state.slots)
+        sources = list(self.settings.allow_from)
+        if not ports:
+            return {"ports": [], "allow_from": sources, "rules": [], "per_port": []}
+        low, high = min(ports), max(ports)
+        span_low, span_high = min(low, PUBLIC_LOW), max(high, PUBLIC_HIGH)
+        rules = [
+            f"ufw allow from {address} to any port {span_low}:{span_high} proto tcp"
+            for address in sources
+        ]
+        rules.append(
+            f"# cloud firewall: allow TCP {span_low}-{span_high} from "
+            + (", ".join(sources) or "<app egress>")
+        )
+        per_port = [
+            f"ufw allow from {address} to any port {port} proto tcp"
+            for address in sources
+            for port in ports
+        ]
+        return {
+            "ports": ports,
+            "range": [span_low, span_high],
+            "allow_from": sources,
+            "rules": rules,
+            "per_port": per_port,
+        }
+
+    # -- bootstrap ----------------------------------------------------------
+
+    async def bootstrap(
+        self,
+        *,
+        ss=None,
+        source=None,
+        reality=13,
+        ss_base=PUBLIC_LOW,
+        reality_base=4013,
+        allow_from=None,
+        public_host=None,
+    ):
+        """Import the two inventories, measure them, then assign ports."""
+        if allow_from:
+            self.settings.allow_from = tuple(allow_from)
+            self.state.settings = self.settings
+        if public_host:
+            self.settings.public_host = public_host
+            self.state.settings = self.settings
+        imported = {}
+        added = []
+        if ss is not None:
+            report = self.registry.import_payload(ss, source="ss")
+            imported["ss"] = report.as_dict()
+            added.extend(node.id for node in report.added)
+        if source is not None:
+            report = self.registry.import_payload(source, source="source")
+            imported["source"] = report.as_dict()
+            added.extend(node.id for node in report.added)
+        self.registry.save()
+        if added:
+            await self._apply_engine(extra=set(added))
+            results = await self._probe_ids(added)
+            dead = [node_id for node_id in added if not results.get(node_id, {}).get("ok")]
+            for node_id in dead:
+                self.registry.set_enabled(node_id, False)
+            self.registry.save()
+            if dead:
+                await self._apply_engine()
+
+        assignments = []
+        ss_nodes = [node for node in self.registry.nodes() if node.tier == "ss" and node.enabled]
+        for index, node in enumerate(sorted(ss_nodes, key=lambda n: n.label.lower())):
+            port = ss_base + index
+            if port > PUBLIC_HIGH or self.table.find(port) is not None:
+                continue
+            try:
+                slot = self.table.add(port, node.id)
+            except RelayError:
+                continue
+            assignments.append({"port": slot.port, "node": node.id, "tier": node.tier})
+
+        if reality:
+            used = {slot.node_id for slot in self.state.slots}
+            chosen = []
+            for tier in ("premium", "recommend", "free"):
+                need = reality - len(chosen)
+                if need <= 0:
+                    break
+                chosen.extend(
+                    self.table.rank(tier=tier, exclude=used | {n.id for n in chosen}, limit=need)
+                )
+            for index, node in enumerate(chosen):
+                port = reality_base + index
+                if port > PUBLIC_HIGH or self.table.find(port) is not None:
+                    continue
+                try:
+                    slot = self.table.add(port, node.id)
+                except RelayError:
+                    continue
+                assignments.append({"port": slot.port, "node": node.id, "tier": node.tier})
+
+        self._save_state()
+        await self._apply_engine()
+        return {
+            "imported": imported,
+            "assigned": assignments,
+            "ports": len(assignments),
+            "ss_available": len(ss_nodes),
+            "reality_available": len(
+                [node for node in self.registry.nodes() if node.scheme == "vless" and node.enabled]
+            ),
+        }
+
+    # -- monitor ------------------------------------------------------------
+
+    async def _monitor_loop(self):
+        await asyncio.sleep(random.uniform(1.0, 3.0))
+        while True:
+            try:
+                await self._round()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001  (a probe must never kill the daemon)
+                LOG.exception("probe round failed")
+            await asyncio.sleep(self.settings.probe_interval + random.uniform(0.0, 3.0))
+
+    async def _round(self):
+        self._rounds += 1
+        slots = self.table.slots()
+        if not slots:
+            return
+        semaphore = asyncio.Semaphore(4)
+
+        async def one(slot):
+            async with semaphore:
+                node = self.registry.get(slot.node_id)
+                try:
+                    latency = await liveness(
+                        slot.socks_port, self.settings.probe_url, timeout=self.settings.timeout
+                    )
+                    self.stats.success(node.fingerprint, latency_ms=latency)
+                    return slot, None
+                except (RelayError, OSError, asyncio.TimeoutError) as exc:
+                    health = self.stats.failure(
+                        node.fingerprint,
+                        error=str(exc),
+                        threshold=self.settings.failures,
+                        cooldown=self.settings.cooldown,
+                    )
+                    return slot, health
+
+        outcomes = await asyncio.gather(*(one(slot) for slot in slots))
+        for slot, health in outcomes:
+            if health is None or not health.quarantined():
+                continue
+            if slot.pinned or not self.settings.auto_swap:
+                continue
+            await self._promote(slot)
+
+        if time.time() - self._last_chain >= self.settings.chain_interval:
+            self._last_chain = time.time()
+            await self.chain_test()
+        else:
+            self._save_stats()
+
+    async def _promote(self, slot):
+        try:
+            swap = self.table.promote(slot)
+        except RelayError as exc:
+            LOG.warning("cannot promote %s: %s", slot.port, exc)
+            return None
+        if swap is None or swap.old_id == swap.new_id:
+            return None
+        node = self.registry.get(swap.new_id)
+        selector = self.engine.last_render.selectors[slot.socks_port]
+        try:
+            await self.engine.set_selector(selector, node.tag)
+        except EngineError as exc:
+            LOG.warning("selector swap for %s failed: %s", slot.port, exc)
+            return None
+        self._save_state()
+        record = {
+            "at": time.time(),
+            "port": slot.port,
+            "old": swap.old_id,
+            "new": swap.new_id,
+            "reason": "quarantined",
+        }
+        self._swaps.append(record)
+        self._swaps[:] = self._swaps[-50:]
+        LOG.warning("port %s moved %s -> %s", slot.port, swap.old_id, swap.new_id)
+        return swap

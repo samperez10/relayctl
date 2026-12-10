@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "relayd"
+version = "0.1.0"
+description = "Multi-port HTTP CONNECT relay with a sing-box engine and hot-swappable upstreams"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+relayctl = "relayctl.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["relayd", "relayd.engines", "relayctl"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"

@@ -1,0 +1,80 @@
+"""``python -m relayd``: the daemon entrypoint."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import logging
+import os
+import signal
+
+from . import VERSION
+from .control import ControlServer, default_root, default_socket
+from .front import Credential
+from .service import Service
+
+
+def _configure(verbose):
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.WARNING,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+
+async def _serve(args):
+    root = args.root or default_root()
+    socket_path = args.socket or default_socket()
+    credential = Credential(args.user, args.password)
+    service = Service(
+        root,
+        binary=args.binary,
+        api_port=args.api_port,
+        credential=credential,
+    )
+    await service.start()
+    control = ControlServer(socket_path, service)
+    await control.start()
+    logging.getLogger("relayd").warning(
+        "relayd %s listening on %s, control socket %s", VERSION, ",", socket_path
+    )
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for name in ("SIGINT", "SIGTERM"):
+        with contextlib.suppress(NotImplementedError, AttributeError, ValueError):
+            loop.add_signal_handler(getattr(signal, name), stop.set)
+    try:
+        await stop.wait()
+    finally:
+        await control.stop()
+        await service.stop()
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="relayd", description=__doc__)
+    parser.add_argument("--verbose", "-v", action="store_true")
+    subparsers = parser.add_subparsers(dest="command")
+    run = subparsers.add_parser("run", help="run the daemon in the foreground")
+    run.add_argument("--root", default=None, help="state directory (default /etc/relayd)")
+    run.add_argument("--socket", default=None, help="control socket path")
+    run.add_argument(
+        "--binary",
+        default=os.environ.get("RELAYD_BINARY", "sing-box"),
+        help="engine binary",
+    )
+    run.add_argument("--api-port", type=int, default=None)
+    run.add_argument("--user", default=os.environ.get("RELAYD_USER", "keycash"))
+    run.add_argument(
+        "--password", default=os.environ.get("RELAYD_PASSWORD", ""), help="proxy password"
+    )
+    args = parser.parse_args(argv)
+    if args.command not in (None, "run"):
+        parser.error(f"unknown command {args.command!r}")
+    _configure(getattr(args, "verbose", False))
+    if not hasattr(args, "root"):
+        parser.error("run the daemon with: python -m relayd run")
+    return asyncio.run(_serve(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

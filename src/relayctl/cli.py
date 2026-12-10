@@ -1,0 +1,462 @@
+"""Command line front end. Every verb is a thin call into the control socket."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from relayd.control import DEFAULT_TIMEOUT, LONG_TIMEOUT, ControlClient, default_socket
+from relayd.errors import ControlError, RelayError
+from relayd.files import write_atomic
+
+
+def client(args):
+    return ControlClient(getattr(args, "socket", None) or default_socket())
+
+
+def load_payload(path):
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        return json.loads(text), text
+    except json.JSONDecodeError:
+        return text, text
+
+
+def table(rows, headers):
+    rows = [[("" if value is None else str(value)) for value in row] for row in rows]
+    widths = []
+    for index, header in enumerate(headers):
+        width = len(str(header))
+        for row in rows:
+            width = max(width, len(row[index]))
+        widths.append(min(width, 48))
+    lines = ["  ".join(str(h).ljust(w) for h, w in zip(headers, widths)).rstrip()]
+    lines.append("  ".join("-" * w for w in widths))
+    for row in rows:
+        lines.append("  ".join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip())
+    return "\n".join(lines)
+
+
+def as_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def coerce(text):
+    for cast in (int, float):
+        try:
+            return cast(text)
+        except ValueError:
+            continue
+    lowered = text.strip().lower()
+    if lowered in ("true", "false", "yes", "no", "on", "off"):
+        return as_bool(lowered)
+    return text
+
+
+# --------------------------------------------------------------------------- #
+# Verbs
+# --------------------------------------------------------------------------- #
+
+
+def cmd_status(args):
+    data = client(args).call("status")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    engine = data["engine"]
+    front = data["front"]
+    print(f"relayd {data['version']}  up {data['uptime_s']}s")
+    print(f"  root      {data['root']}")
+    print(f"  engine    {'running' if engine['running'] else 'stopped'} "
+          f"({engine['outbounds']} outbounds, api :{engine['api_port']})")
+    print(f"  front     {len(front['ports'])} listeners on {front['bind_ip']}, "
+          f"{front['tunnels']} tunnels, auth {'on' if front['authenticated'] else 'OFF'}")
+    print(f"  inventory {data['nodes']} nodes, {data['slots']} slots")
+    if data.get("public_host"):
+        print(f"  public    {data['public_host']}")
+    if data.get("recent_swaps"):
+        print("  recent swaps")
+        for item in data["recent_swaps"][-5:]:
+            print(f"    port {item['port']}: {item['old']} -> {item['new']} ({item['reason']})")
+    return 0
+
+
+def cmd_ports(args):
+    rows = client(args).call("ports")
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no slots assigned yet; run `relayctl slot add <port> <node>`")
+        return 0
+    print(
+        table(
+            [
+                (
+                    row["port"],
+                    row["node"],
+                    row["tier"],
+                    row["label"][:28],
+                    row["exit_ip"] or "-",
+                    "-" if row["latency_ms"] is None else f"{row['latency_ms']:.0f}",
+                    {True: "ok", False: "fail", None: "-"}[row["chain_ok"]],
+                    "ok" if row["healthy"] else f"down({row['failures']})",
+                    "pinned" if row["pinned"] else "",
+                )
+                for row in rows
+            ],
+            ["port", "node", "tier", "label", "exit", "ms", "chain", "health", ""],
+        )
+    )
+    return 0
+
+
+def cmd_nodes(args):
+    rows = client(args).call("nodes", tier=args.tier)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("inventory is empty; import a panel export or add a link")
+        return 0
+    print(
+        table(
+            [
+                (
+                    row["id"],
+                    row["tier"],
+                    row["scheme"],
+                    row["server"],
+                    "-" if row["latency_ms"] is None else f"{row['latency_ms']:.0f}",
+                    row["score"],
+                    "on" if row["enabled"] else "off",
+                    "in use" if row["assigned"] else ("engine" if row["in_engine"] else "-"),
+                    "quarantined" if row["quarantined"] else "",
+                )
+                for row in rows
+            ],
+            ["node", "tier", "scheme", "server", "ms", "score", "state", "", ""],
+        )
+    )
+    return 0
+
+
+def cmd_node_add(args):
+    result = client(args).call(
+        "node.add", uri=args.uri, tier=args.tier, label=args.label
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("created", True) else 0
+
+
+def cmd_node_import(args):
+    payload, _ = load_payload(args.file)
+    result = client(args).call(
+        "node.import",
+        payload=payload,
+        source=str(args.file),
+        dry_run=args.dry_run,
+        timeout=LONG_TIMEOUT,
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def cmd_node_remove(args):
+    print(json.dumps(client(args).call("node.rm", node_id=args.node), indent=2))
+    return 0
+
+
+def cmd_node_enable(args):
+    print(
+        json.dumps(
+            client(args).call("node.enable", node_id=args.node, enabled=args.enabled),
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_node_probe(args):
+    result = client(args).call(
+        "node.probe", node_ids=args.node or None, timeout=LONG_TIMEOUT
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def cmd_slot_add(args):
+    row = client(args).call(
+        "slot.add", port=args.port, node_id=args.node, pinned=args.pinned
+    )
+    print(json.dumps(row, indent=2))
+    return 0
+
+
+def cmd_slot_remove(args):
+    print(json.dumps(client(args).call("slot.rm", port=args.port), indent=2))
+    return 0
+
+
+def cmd_slot_swap(args):
+    result = client(args).call(
+        "slot.swap", port=args.port, node_id=args.node, force=args.force
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def cmd_test(args):
+    if args.chain:
+        result = client(args).call(
+            "chain", ports=args.port or None, timeout=LONG_TIMEOUT
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+            return 0
+        for port, item in sorted(result.items(), key=lambda pair: int(pair[0])):
+            state = "ok" if item["ok"] else "FAIL"
+            detail = item.get("error") or f"HTTP {item['status']} {item['ms']}ms"
+            print(f"{port}  {state:5s} {detail}")
+        return 0
+    result = client(args).call(
+        "probe", include_chain=False, timeout=LONG_TIMEOUT
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    for port, item in sorted(result.items(), key=lambda pair: int(pair[0])):
+        if item["ok"]:
+            print(f"{port}  ok   {item['latency_ms']:.0f}ms  exit {item.get('exit_ip', '-')}")
+        else:
+            print(f"{port}  FAIL {item.get('error', '')}")
+    return 0 if all(item["ok"] for item in result.values()) else 1
+
+
+def cmd_settings(args):
+    if args.action == "get":
+        data = client(args).call("settings.get")
+        print(json.dumps(data, indent=2))
+        return 0
+    if not args.changes:
+        print("usage: relayctl settings set key=value [key=value ...]", file=sys.stderr)
+        return 2
+    changes = {}
+    for change in args.changes:
+        key, separator, value = change.partition("=")
+        if not separator:
+            print(f"ignoring {change!r}: expected key=value", file=sys.stderr)
+            continue
+        changes[key.strip()] = coerce(value)
+    data = client(args).call("settings.set", **changes)
+    print(json.dumps(data, indent=2))
+    return 0
+
+
+def cmd_export(args):
+    text = client(args).call("export", host=args.host)
+    if args.file:
+        write_atomic(Path(args.file), text)
+        print(f"wrote {len(text.splitlines())} proxy lines to {args.file}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_firewall(args):
+    data = client(args).call("firewall")
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    if not data["ports"]:
+        print("no slots assigned yet")
+        return 0
+    print(f"ports {data['range'][0]}-{data['range'][1]} from "
+          f"{', '.join(data['allow_from']) or '<app egress>'}")
+    for rule in data["rules"]:
+        print(rule)
+    if args.per_port:
+        print("\nper-port alternative:")
+        for rule in data["per_port"]:
+            print(rule)
+    return 0
+
+
+def cmd_bootstrap(args):
+    ss = None
+    source = None
+    if args.ss:
+        ss, _ = load_payload(args.ss)
+    if args.source:
+        source, _ = load_payload(args.source)
+    if ss is None and source is None:
+        print("nothing to import: pass --ss and/or --source", file=sys.stderr)
+        return 2
+    result = client(args).call(
+        "bootstrap",
+        ss=ss,
+        source=source,
+        reality=args.reality,
+        allow_from=args.allow_from or None,
+        public_host=args.public_host,
+        timeout=LONG_TIMEOUT,
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Parser
+# --------------------------------------------------------------------------- #
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="relayctl", description="Control a relayd instance"
+    )
+    parser.add_argument("--socket", default=None, help="control socket path")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.set_defaults(handler=cmd_status)
+
+    sub = parser.add_subparsers(dest="command")
+
+    status = sub.add_parser("status", help="daemon, engine and listener summary")
+    status.add_argument("--json", action="store_true")
+    status.set_defaults(handler=cmd_status)
+
+    ports = sub.add_parser("ports", help="assigned ports and their upstreams")
+    ports.add_argument("--json", action="store_true")
+    ports.set_defaults(handler=cmd_ports)
+
+    nodes = sub.add_parser("nodes", help="node inventory")
+    nodes.add_argument("--tier", default=None)
+    nodes.add_argument("--json", action="store_true")
+    nodes.set_defaults(handler=cmd_nodes)
+
+    node = sub.add_parser("node", help="inventory operations")
+    node_sub = node.add_subparsers(dest="node_command", required=True)
+
+    add = node_sub.add_parser("add", help="add one share link")
+    add.add_argument("uri")
+    add.add_argument("--tier", default="custom")
+    add.add_argument("--label", default=None)
+    add.set_defaults(handler=cmd_node_add)
+
+    imp = node_sub.add_parser("import", help="import a panel export, ss list or link file")
+    imp.add_argument("file")
+    imp.add_argument("--dry-run", action="store_true")
+    imp.set_defaults(handler=cmd_node_import)
+
+    rm = node_sub.add_parser("rm", help="remove a node that serves no port")
+    rm.add_argument("node")
+    rm.set_defaults(handler=cmd_node_remove)
+
+    enable = node_sub.add_parser("enable", help="re-enable a node")
+    enable.add_argument("node")
+    enable.set_defaults(handler=cmd_node_enable, enabled=True)
+
+    disable = node_sub.add_parser("disable", help="quarantine a node by hand")
+    disable.add_argument("node")
+    disable.set_defaults(handler=cmd_node_enable, enabled=False)
+
+    probe = node_sub.add_parser("probe", help="measure nodes through the engine")
+    probe.add_argument("node", nargs="*")
+    probe.set_defaults(handler=cmd_node_probe)
+
+    slot = sub.add_parser("slot", help="port assignments")
+    slot_sub = slot.add_subparsers(dest="slot_command", required=True)
+
+    slot_add = slot_sub.add_parser("add", help="bind a public port to a node")
+    slot_add.add_argument("port", type=int)
+    slot_add.add_argument("node")
+    slot_add.add_argument("--pinned", action="store_true")
+    slot_add.set_defaults(handler=cmd_slot_add)
+
+    slot_rm = slot_sub.add_parser("rm", help="drop a port")
+    slot_rm.add_argument("port", type=int)
+    slot_rm.set_defaults(handler=cmd_slot_remove)
+
+    slot_swap = slot_sub.add_parser("swap", help="move a port to another node, hot")
+    slot_swap.add_argument("port", type=int)
+    slot_swap.add_argument("node")
+    slot_swap.add_argument("--force", action="store_true")
+    slot_swap.set_defaults(handler=cmd_slot_swap)
+
+    test = sub.add_parser("test", help="probe every assigned port")
+    test.add_argument("port", nargs="*", type=int)
+    test.add_argument("--chain", action="store_true", help="full path through the public port")
+    test.add_argument("--json", action="store_true")
+    test.set_defaults(handler=cmd_test)
+
+    settings = sub.add_parser("settings", help="read or change settings")
+    settings_sub = settings.add_subparsers(dest="action", required=True)
+    settings_get = settings_sub.add_parser("get")
+    settings_get.set_defaults(handler=cmd_settings, changes=[])
+    settings_set = settings_sub.add_parser("set")
+    settings_set.add_argument("changes", nargs="+")
+    settings_set.set_defaults(handler=cmd_settings)
+
+    export = sub.add_parser("export", help="print host:port:user:pass lines")
+    export.add_argument("--host", default=None)
+    export.add_argument("--file", default=None)
+    export.set_defaults(handler=cmd_export)
+
+    firewall = sub.add_parser("firewall", help="firewall rules for the assigned range")
+    firewall.add_argument("--per-port", action="store_true")
+    firewall.add_argument("--json", action="store_true")
+    firewall.set_defaults(handler=cmd_firewall)
+
+    boot = sub.add_parser("bootstrap", help="import inventories, probe, assign ports")
+    boot.add_argument("--ss", default=None, help="shadowsocks list (embedded json)")
+    boot.add_argument("--source", default=None, help="panel export with vless/vmess")
+    boot.add_argument("--reality", type=int, default=13)
+    boot.add_argument("--allow-from", nargs="*", default=None)
+    boot.add_argument("--public-host", default=None)
+    boot.set_defaults(handler=cmd_bootstrap)
+
+    menu = sub.add_parser("menu", help="interactive menu")
+    menu.set_defaults(handler=cmd_menu)
+
+    return parser
+
+
+def cmd_menu(args):
+    from . import menu as menu_module
+
+    return menu_module.run(args)
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        from . import menu as menu_module
+
+        return menu_module.run(args)
+    handler = getattr(args, "handler", None)
+    if handler is None:
+        parser.print_help()
+        return 2
+    try:
+        return handler(args) or 0
+    except ControlError as exc:
+        print(f"relayctl: {exc}", file=sys.stderr)
+        return 1
+    except RelayError as exc:
+        print(f"relayctl: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

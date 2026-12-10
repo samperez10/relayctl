@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "updated_at": 0,
+  "nodes": [
+    {
+      "id": "vl-192-0-2-10",
+      "uri": "vless://00000000-0000-4000-8000-000000000000@192.0.2.10:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789ab&type=tcp#Example",
+      "fingerprint": "0000000000000000",
+      "tier": "premium",
+      "label": "Example Reality",
+      "source": "nodes.example.json",
+      "added_at": 0,
+      "enabled": true
+    },
+    {
+      "id": "ss-example",
+      "uri": "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpzZWNyZXQ@192.0.2.20:443#Example",
+      "fingerprint": "1111111111111111",
+      "tier": "ss",
+      "label": "Example Shadowsocks",
+      "source": "nodes.example.json",
+      "added_at": 0,
+      "enabled": true
+    }
+  ]
+}

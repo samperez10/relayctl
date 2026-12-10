@@ -1,0 +1,24 @@
+[Unit]
+Description=relayd HTTP CONNECT relay (single sing-box engine)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/relayd/relayd.env
+WorkingDirectory=/opt/relayd
+Environment=PYTHONPATH=/opt/relayd/src
+ExecStart=/usr/bin/python3 -m relayd run --root /etc/relayd --socket /run/relayd.sock
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/etc/relayd
+
+[Install]
+WantedBy=multi-user.target
