@@ -25,6 +25,19 @@ from .errors import NodeError, StateError, UnknownNode
 from .files import read_json, write_atomic
 
 TIERS = ("premium", "free", "recommend", "ss", "custom")
+
+# Section name -> scheme, in the order a merged inventory is read. Both
+# spellings are accepted so a hand-written file cannot be silently ignored.
+SECTION_ORDER = (
+    ("vless_reality", "vless"),
+    ("vless_xhttp", "vless"),
+    ("vless", "vless"),
+    ("vmess", "vmess"),
+    ("shadowsocks", "ss"),
+    ("ss", "ss"),
+    ("hysteria2", "hysteria2"),
+    ("hy2", "hysteria2"),
+)
 SCHEMES = ("vless", "vmess", "ss", "hysteria2")
 REGISTRY_VERSION = 1
 
@@ -551,6 +564,34 @@ def _label_from_entry(entry):
     return None
 
 
+def _normalise(name):
+    """``VLES-REALITY``, ``vless reality`` and ``vless_reality`` are one name."""
+    return re.sub(r"[^a-z0-9]+", "_", str(name).lower()).strip("_")
+
+
+def sections(payload):
+    """Yield ``(section, scheme, entries)`` for every recognised section.
+
+    Underscores, hyphens and spaces are equivalent, and ``shadowsocks`` is the
+    same section as ``ss``. Works for a merged inventory, a panel export, or a
+    hand-written file.
+    """
+    if not isinstance(payload, dict):
+        return []
+    present = {}
+    for raw in payload:
+        present.setdefault(_normalise(raw), raw)
+    found = []
+    for name, scheme in SECTION_ORDER:
+        raw = present.get(name)
+        if raw is None:
+            continue
+        entries = payload[raw]
+        if isinstance(entries, list):
+            found.append((name, scheme, entries))
+    return found
+
+
 class Registry:
     """The ``nodes.json`` inventory."""
 
@@ -694,37 +735,55 @@ class Registry:
 
         if isinstance(payload, dict) and isinstance(payload.get("nodes"), list):
             for entry in payload["nodes"]:
-                if not isinstance(entry, dict) or "uri" not in entry:
+                if not isinstance(entry, dict):
+                    report.skip("registry entry is not an object")
+                    continue
+                declared = _normalise(entry.get("protocol") or entry.get("scheme") or "")
+                uri = entry.get("uri")
+                tier = str(entry.get("tier") or "custom")
+                if not uri and (declared in ("ss", "shadowsocks") or _ss_fields(entry)):
+                    # A hand-written list may carry credentials instead of a link.
+                    try:
+                        uri = _ss_uri(entry)
+                    except StateError:
+                        uri = None
+                    tier = "ss"
+                if not uri:
                     report.skip("registry entry without uri")
                     continue
                 self._import_one(
-                    entry["uri"],
+                    uri,
                     report,
                     source=source or str(entry.get("source") or ""),
-                    tier=str(entry.get("tier") or "custom"),
-                    label=entry.get("label"),
+                    tier=tier,
+                    label=entry.get("label") or _label_from_entry(entry),
                     dry_run=dry_run,
                 )
             return report
 
         if isinstance(payload, dict):
-            keys = ("vless_reality", "vless_xhttp", "vless", "vmess", "ss", "hysteria2")
-            found = [key for key in keys if isinstance(payload.get(key), list)]
+            found = sections(payload)
             if found:
-                for key in found:
-                    for entry in payload[key]:
+                for name, scheme, entries in found:
+                    for entry in entries:
                         if not isinstance(entry, dict):
-                            report.skip("panel entry is not an object")
+                            report.skip(f"{name}: entry is not an object")
                             continue
+                        declared = _normalise(
+                            entry.get("protocol") or entry.get("scheme") or ""
+                        )
+                        if declared in ("ss", "shadowsocks"):
+                            scheme = "ss"
+                        elif declared in ("vless", "reality", "xhttp", "vmess"):
+                            scheme = "vmess" if declared == "vmess" else "vless"
                         zone = entry.get("zone") or entry.get("tag") or ""
-                        schedule = entry.get("protocol") or key.split("_")[0]
-                        tier = "ss" if schedule == "ss" else _tier_from_zone(zone)
+                        tier = "ss" if scheme == "ss" else _tier_from_zone(zone)
                         label = _label_from_entry(entry)
                         uri = entry.get("uri")
-                        if not uri and schedule == "ss":
+                        if not uri and scheme == "ss":
                             uri = _ss_uri(entry)
                         if not uri:
-                            report.skip("panel entry without uri")
+                            report.skip(f"{name}: entry without uri")
                             continue
                         self._import_one(
                             uri,
@@ -802,6 +861,11 @@ class Registry:
         else:
             report.duplicates += 1
         return node if created else None
+
+
+def _ss_fields(entry):
+    """True when the entry carries everything needed to build an ss link."""
+    return all(entry.get(key) for key in ("server", "port", "method", "password"))
 
 
 def _ss_uri(entry):

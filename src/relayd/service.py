@@ -568,32 +568,32 @@ class Service:
 
     async def bootstrap(
         self,
+        payload=None,
         *,
-        ss=None,
-        source=None,
         reality=13,
         ss_base=PUBLIC_LOW,
         reality_base=4013,
         allow_from=None,
         public_host=None,
     ):
-        """Import the two inventories, measure them, then assign ports."""
+        """Import one inventory, measure it, then assign ports.
+
+        ``payload`` is the merged document: ``shadowsocks``, ``vless_reality``,
+        ``vless_xhttp`` and ``vmess`` sections in one file. A panel export that
+        happens to lack the Shadowsocks section still works.
+        """
         if allow_from:
             self.settings.allow_from = tuple(allow_from)
             self.state.settings = self.settings
         if public_host:
             self.settings.public_host = public_host
             self.state.settings = self.settings
+        if payload is None:
+            raise RelayError("bootstrap needs an inventory payload")
         imported = {}
-        added = []
-        if ss is not None:
-            report = self.registry.import_payload(ss, source="ss")
-            imported["ss"] = report.as_dict()
-            added.extend(node.id for node in report.added)
-        if source is not None:
-            report = self.registry.import_payload(source, source="source")
-            imported["source"] = report.as_dict()
-            added.extend(node.id for node in report.added)
+        report = self.registry.import_payload(payload, source="inventory")
+        imported["inventory"] = report.as_dict()
+        added = [node.id for node in report.added]
         self.registry.save()
         if added:
             await self._apply_engine(extra=set(added))

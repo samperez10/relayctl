@@ -292,19 +292,10 @@ def cmd_firewall(args):
 
 
 def cmd_bootstrap(args):
-    ss = None
-    source = None
-    if args.ss:
-        ss, _ = load_payload(args.ss)
-    if args.source:
-        source, _ = load_payload(args.source)
-    if ss is None and source is None:
-        print("nothing to import: pass --ss and/or --source", file=sys.stderr)
-        return 2
+    payload, _ = load_payload(args.nodes)
     result = client(args).call(
         "bootstrap",
-        ss=ss,
-        source=source,
+        payload=payload,
         reality=args.reality,
         allow_from=args.allow_from or None,
         public_host=args.public_host,
@@ -415,9 +406,12 @@ def build_parser():
     firewall.add_argument("--json", action="store_true")
     firewall.set_defaults(handler=cmd_firewall)
 
-    boot = sub.add_parser("bootstrap", help="import inventories, probe, assign ports")
-    boot.add_argument("--ss", default=None, help="shadowsocks list (embedded json)")
-    boot.add_argument("--source", default=None, help="panel export with vless/vmess")
+    boot = sub.add_parser("bootstrap", help="import an inventory, probe, assign ports")
+    boot.add_argument(
+        "--nodes",
+        default=str(Path.cwd() / "seeds" / "inventory.json"),
+        help="merged inventory (default ./seeds/inventory.json)",
+    )
     boot.add_argument("--reality", type=int, default=13)
     boot.add_argument("--allow-from", nargs="*", default=None)
     boot.add_argument("--public-host", default=None)

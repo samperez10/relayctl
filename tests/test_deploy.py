@@ -1,17 +1,18 @@
 """Checks on the deploy assets themselves.
 
-A unit-file mistake cannot be caught by the Python suite at runtime, and this
-one reached the droplet: ``ProtectSystem=strict`` makes ``/run`` read-only, so
-the daemon died creating its control socket. These tests pin the pairing so it
-cannot regress.
+A unit-file or shell mistake cannot be caught by the Python suite at runtime,
+and one reached the droplet: ProtectSystem=strict made /run read-only, so the
+daemon died creating its control socket. These tests pin the pairing.
 """
-import re
+import subprocess
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 UNIT = ROOT / "deploy" / "relayd.service"
-SETUP = ROOT / "deploy" / "setup.sh"
+INSTALL = ROOT / "install.sh"
+RUNBOOK = ROOT / "deploy" / "CUTOVER.md"
+README = ROOT / "README.md"
 
 
 def directives(path):
@@ -49,10 +50,10 @@ class UnitFileTests(unittest.TestCase):
     def test_read_write_paths_cover_everything_the_daemon_writes(self):
         self.assertEqual(self.unit["ProtectSystem"], "strict")
         writable = self.unit["ReadWritePaths"].split()
-        socket = Path(self.unit["ExecStart"].split("--socket ")[1].split()[0])
-        state_root = Path(self.unit["ExecStart"].split("--root ")[1].split()[0])
+        command = self.unit["ExecStart"]
+        socket = Path(command.split("--socket ")[1].split()[0])
+        state_root = Path(command.split("--root ")[1].split()[0])
         self.assertIn(str(state_root), writable)
-        # The socket's directory must be writable or startup dies with EROFS.
         self.assertIn(str(socket.parent), writable)
 
     def test_engine_gets_enough_file_descriptors(self):
@@ -62,56 +63,67 @@ class UnitFileTests(unittest.TestCase):
         self.assertIn("WantedBy=multi-user.target", self.text)
 
 
-class SetupScriptTests(unittest.TestCase):
+class InstallerTests(unittest.TestCase):
     def setUp(self):
-        self.text = SETUP.read_text()
+        self.text = INSTALL.read_text()
 
-    def test_it_installs_the_unit_and_reloads(self):
-        self.assertIn("deploy/relayd.service", self.text)
-        self.assertIn("systemctl daemon-reload", self.text)
+    def test_it_is_executable_and_syntactically_valid(self):
+        self.assertTrue(INSTALL.exists())
+        result = subprocess.run(["bash", "-n", str(INSTALL)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_it_needs_no_arguments_in_the_common_case(self):
+        self.assertIn('NODES="$ROOT/seeds/inventory.json"', self.text)
+        self.assertIn("--check", self.text)
+
+    def test_it_installs_the_unit_and_the_command(self):
+        self.assertIn('install -m 0644 "$ROOT/deploy/relayd.service" "$UNIT"', self.text)
+        self.assertIn("/usr/local/bin/relayctl", self.text)
         self.assertIn("systemctl enable relayd", self.text)
-        self.assertIn("systemctl restart relayd", self.text)
+        self.assertIn("systemctl daemon-reload", self.text)
 
     def test_it_waits_for_the_same_socket_the_unit_uses(self):
-        self.assertIn("/run/relayd.sock", self.text)
+        self.assertIn("SOCKET=/run/relayd.sock", self.text)
         self.assertIn("/run/relayd.sock", UNIT.read_text())
 
-    def test_it_adds_swap_only_on_small_hosts(self):
+    def test_it_freezes_the_legacy_forwarder_out_of_the_way(self):
+        self.assertIn("--keep-legacy", self.text)
+        self.assertIn("systemctl stop keycash-forwarder", self.text)
+
+    def test_it_copies_and_imports_one_inventory(self):
+        self.assertIn("$SEEDS_DIR/inventory.json", self.text)
+        self.assertIn("relayctl bootstrap", self.text)
+
+    def test_it_gates_on_the_public_path(self):
+        self.assertIn("relayctl test --chain", self.text)
+        self.assertIn("GATE=1", self.text)
+
+    def test_swap_is_conditional(self):
         self.assertIn("--no-swap", self.text)
         self.assertIn("MemTotal", self.text)
         self.assertIn("SwapTotal", self.text)
 
-    def test_it_honours_an_inherited_password(self):
-        self.assertIn("${RELAYD_PASSWORD:-}", self.text)
 
-    def test_it_stops_the_legacy_forwarder_unless_told_not_to(self):
-        self.assertIn("--keep-legacy", self.text)
-        self.assertIn("keycash-forwarder", self.text)
+class RunbookTests(unittest.TestCase):
+    def test_runbook_describes_the_installer_that_exists(self):
+        text = RUNBOOK.read_text()
+        self.assertIn("install.sh", text)
+        self.assertIn("--check", text)
+        self.assertNotIn("deploy/setup.sh", text)
 
-    def test_shell_syntax_is_valid(self):
-        import subprocess
+    def test_the_old_installer_is_gone(self):
+        self.assertFalse((ROOT / "deploy" / "setup.sh").exists())
 
-        result = subprocess.run(
-            ["bash", "-n", str(SETUP)], capture_output=True, text=True
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def test_readme_points_at_one_inventory_and_the_installer(self):
+        text = README.read_text()
+        self.assertIn("seeds/inventory.json", text)
+        self.assertIn("merge_seeds.py", text)
+        self.assertIn("install.sh", text)
+        self.assertNotIn("deploy/setup.sh", text)
 
-
-class CommandTests(unittest.TestCase):
-    def test_setup_installs_a_relayctl_command(self):
-        text = SETUP.read_text()
-        self.assertIn("/usr/local/bin/relayctl", text)
-        self.assertIn("-m relayctl", text)
-
-    def test_runbook_uses_the_command_that_is_installed(self):
-        runbook = (ROOT / "deploy" / "CUTOVER.md").read_text()
-        self.assertIn("relayctl ports", runbook)
-        self.assertIn("/usr/local/bin/relayctl", SETUP.read_text())
-
-    def test_readme_documents_the_swap_behaviour(self):
-        text = (ROOT / "README.md").read_text()
-        self.assertIn("swap", text.lower())
-        self.assertIn("--no-swap", text)
+    def test_seed_contents_never_enter_git(self):
+        ignores = (ROOT / ".gitignore").read_text()
+        self.assertIn("seeds/*.json", ignores)
 
 
 if __name__ == "__main__":

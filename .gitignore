@@ -11,3 +11,8 @@ state.json
 stats.json
 relayd.env
 *.log
+
+# The merged seed inventory carries live credentials. The directory ships with
+# the upload; its contents never reach git.
+seeds/*.json
+!seeds/.gitkeep

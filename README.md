@@ -41,7 +41,7 @@ On Termux against the real 109-node inventory (12 Shadowsocks + 97 Reality):
 | Hot swap while traffic flows | 27-32 ms, 32 requests sampled, 0 failures, same engine pid |
 | Engine memory, 109 outbounds + 100 selectors + 100 inbounds | 59.5 MB |
 | Cold boot of 100 listeners | ~100 ms |
-| Unit tests | 124 |
+| Unit tests | 136 |
 
 Two behaviours that shaped the design were verified against sing-box 1.14.8:
 
@@ -54,8 +54,8 @@ Two behaviours that shaped the design were verified against sing-box 1.14.8:
 ## Requirements
 
 - Python 3.11+ (tested on 3.14), standard library only.
-- sing-box 1.14+ on the host. `deploy/setup.sh` installs it.
-- No root needed for ports above 1024.
+- sing-box 1.14+; `install.sh` downloads it.
+- Root for the installer. The daemon itself only needs ports above 1024.
 
 XHTTP is refused at parse time with a clear message: sing-box has no XHTTP
 transport, so those links would poison the config. They are counted and skipped
@@ -64,7 +64,17 @@ on import, and can be enabled later behind a second (xray) engine.
 ## Quick start (any host, for testing)
 
 ```sh
-cd relayd
+python3 scripts/merge_seeds.py --ss ss_embedded.json --panel panel.json \
+  --out seeds/inventory.json
+```
+
+It writes sections — `shadowsocks`, `vless_reality`, `vless_xhttp`, `vmess` — and
+drops duplicates by connection fingerprint. Inputs may be a panel export, a
+registry, a list of links, or a base64 subscription.
+
+Then run it in the foreground:
+
+```sh
 PYTHONPATH=src python3 -m relayd run \
   --root /tmp/relayd --socket /tmp/relayd/relayd.sock \
   --binary /usr/local/bin/sing-box --password secret
@@ -72,7 +82,7 @@ PYTHONPATH=src python3 -m relayd run \
 # second shell
 export PYTHONPATH=src
 python3 -m relayctl --socket /tmp/relayd/relayd.sock bootstrap \
-  --ss ss_embedded.json --source panel.json \
+  --nodes seeds/inventory.json \
   --reality 13 --allow-from 203.0.113.9 --public-host 203.0.113.9
 
 python3 -m relayctl --socket /tmp/relayd/relayd.sock ports
@@ -80,27 +90,24 @@ python3 -m relayctl --socket /tmp/relayd/relayd.sock test --chain
 python3 scripts/verify.py --socket /tmp/relayd/relayd.sock --password secret
 ```
 
-`--source` accepts a panel export (`vless_reality` / `vless_xhttp` / `vmess`
-keys), a registry JSON, a list of `ss://` or `vless://` links, or a base64
-subscription body. Shadowsocks entries in `{name, server, port, method,
-password}` form are rebuilt into canonical SIP002 links.
-
 ## Production
 
 ```sh
-bash deploy/setup.sh --ss ss_embedded.json --source panel.json \
-  --reality 13 --allow-from <app-egress-ip> --public-host <relay-ip>
+tar czf relayd.tgz relayd
+scp relayd.tgz root@<host>:/root/
+ssh root@<host> 'cd /root && tar xzf relayd.tgz && bash relayd/install.sh'
 ```
 
-It installs `/usr/local/bin/relayctl`, so the commands below work as written on
-the host. Then follow `deploy/CUTOVER.md` for the ordering, the verification
-gates, and the rollback.
+No flags in the common case. `install.sh` finds `seeds/inventory.json`, detects
+the public IP, generates the proxy password once and keeps it on re-run, adds
+swap only below 900 MB of RAM, installs the unit, stops `keycash-forwarder` if
+it holds the ports, imports the inventory, assigns 12 Shadowsocks and 13 Reality
+ports, verifies all 25 through the public path, and prints the lines for the app.
 
-On a host reporting 900 MB of RAM or less with no swap, `setup.sh` adds a 1 GB
-swapfile and sets `vm.swappiness=10` before the engine starts, so the config
-parse at boot cannot be OOM-killed. `--no-swap` skips it. Pass
-`RELAYD_PASSWORD=...` in the environment to pin the credential instead of
-generating one.
+`bash relayd/install.sh --check` prints exactly what it would do and changes
+nothing. `--allow-from`, `--reality N`, `--no-swap`, `--keep-legacy`,
+`--password`, `--no-bootstrap` and `--apply-firewall` are documented in the
+script header.
 
 ## Commands
 
@@ -121,7 +128,8 @@ generating one.
 | `relayctl export [--file F]` | `host:port:user:pass` lines |
 | `relayctl firewall [--per-port]` | range rule for ufw + cloud firewall |
 | `relayctl settings get\|set k=v` | tunables, with `restart_required` reported |
-| `relayctl bootstrap ...` | import both inventories, probe, assign |
+| `relayctl bootstrap --nodes F` | import the inventory, probe, assign |
+| `scripts/merge_seeds.py` | one inventory from panel and ss lists |
 | `scripts/verify.py` | acceptance: full path, hot swap, memory |
 
 ## Files
@@ -133,7 +141,8 @@ generating one.
 | `/etc/relayd/stats.json` | 0600 | daemon, flushed per probe round |
 | `/etc/relayd/engine.json` | 0600 | daemon, rendered config |
 | `/etc/relayd/engine.log` | 0600 | sing-box stdout/stderr |
-| `/etc/relayd/relayd.env` | 0600 | you, once |
+| `/etc/relayd/seeds/inventory.json` | 0600 | `install.sh`, copied from the upload |
+| `/etc/relayd/relayd.env` | 0600 | `install.sh`, password preserved on re-run |
 | `/run/relayd.sock` | 0600 | daemon, JSON lines for the CLI |
 
 `nodes.json` is the inventory (URIs, credentials by reference); `state.json` is
@@ -155,9 +164,12 @@ src/relayd/
   control.py      unix-socket protocol, client and server
   __main__.py     daemon entrypoint
 src/relayctl/     CLI and menu
+install.sh        the installer: preflight, packages, engine, unit, gate
+scripts/merge_seeds.py  one inventory from panel and ss lists
 scripts/verify.py acceptance check
-deploy/           unit, setup, cutover, examples
-tests/            124 unit tests + fakes (no network required)
+seeds/            inventory.json lives here (gitignored), ships in the upload
+deploy/           unit, cutover, examples
+tests/            136 unit tests + fakes (no network required)
 ```
 
 ## Design notes
