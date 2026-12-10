@@ -29,6 +29,8 @@ OPS = {
     "slot.add": "slot_add",
     "slot.rm": "slot_remove",
     "slot.swap": "slot_swap",
+    "slot.pin": "slot_pin",
+    "engine.restart": "engine_restart",
     "probe": "probe_all",
     "chain": "chain_test",
     "cred.list": "cred_list",

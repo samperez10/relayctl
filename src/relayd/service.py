@@ -442,6 +442,19 @@ class Service:
             await self.engine.set_selector(selector, node.tag)
         return self._row(slot)
 
+    async def slot_pin(self, port, pinned=True, bind_ip=None):
+        slot = self.table.pin(port, pinned=pinned, bind_ip=bind_ip)
+        self._save_state()
+        return {"port": slot.port, "node": slot.node_id, "pinned": slot.pinned}
+
+    async def engine_restart(self):
+        """Re-apply the config: one engine restart, listeners rebound."""
+        await self._apply_engine()
+        return {
+            "running": bool(self.engine and self.engine.running),
+            "outbounds": len(self._engine_ids),
+        }
+
     async def slot_remove(self, port, bind_ip=None):
         slot = self.table.remove(port, bind_ip)
         await self.front.unbind(slot.bind_ip, slot.port)

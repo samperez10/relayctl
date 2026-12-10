@@ -82,6 +82,13 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.service._engine_guard())
         self.assertEqual(self.calls, 2)
 
+    async def test_engine_restart_reapplies_the_config(self):
+        self.install(running=True)
+        self.calls = 0
+        result = await self.service.engine_restart()
+        self.assertEqual(self.calls, 1)
+        self.assertTrue(result["running"])
+
     async def test_probe_round_repairs_the_engine_first(self):
         self.install(running=False)
 

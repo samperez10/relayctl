@@ -188,6 +188,12 @@ class SlotTable:
         slot.node_id = node.id
         return Swap(port=slot.port, bind_ip=slot.bind_ip, old_id=current.id, new_id=node.id)
 
+    def pin(self, port, pinned=True, bind_ip=None):
+        """Pin or unpin a slot. A pinned slot is never auto-promoted."""
+        slot = self.require(port, bind_ip)
+        slot.pinned = bool(pinned)
+        return slot
+
     def promote(self, slot):
         """Best same-tier replacement for a failing slot, or ``None``."""
         current = self.registry.get(slot.node_id)

@@ -70,6 +70,15 @@ class TableTests(unittest.TestCase):
         self.assertEqual(swap.old_id, self.premium[0].id)
         self.assertEqual(swap.new_id, self.ss.id)
 
+    def test_pin_toggles_and_is_kept(self):
+        slot = self.table.add(4013, self.premium[0].id)
+        self.assertFalse(slot.pinned)
+        self.assertTrue(self.table.pin(4013).pinned)
+        self.assertTrue(self.state.find(4013).pinned)
+        self.assertFalse(self.table.pin(4013, pinned=False).pinned)
+        with self.assertRaises(SlotError):
+            self.table.pin(4099)
+
     def test_pinned_does_not_block_a_manual_swap(self):
         self.table.add(4013, self.premium[0].id, pinned=True)
         swap = self.table.swap(4013, self.premium[1].id)
