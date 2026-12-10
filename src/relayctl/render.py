@@ -60,9 +60,11 @@ def status_line(status, *, width=DEFAULT_WIDTH):
     """One line: version, credits, counts, engine state."""
     from relayd import AUTHOR, VERSION
 
+    # Show the daemon's version, not ours: a stale daemon must not look current.
+    version = status.get("version") or VERSION
     engine = "up" if status.get("engine", {}).get("running") else "down"
     required = [
-        f"relayd {VERSION} by {AUTHOR}",
+        f"relayd {version} by {AUTHOR}",
         f"{status.get('slots', 0)} ports",
         f"{status.get('nodes', 0)} nodes",
         f"engine {engine}",

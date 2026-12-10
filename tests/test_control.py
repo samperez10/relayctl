@@ -105,6 +105,75 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             (await __import__("asyncio").to_thread(client.call, "status"))["slots"], 2
         )
 
+    async def test_every_reply_carries_the_daemon_version(self):
+        import asyncio
+        import json
+
+        reader, writer = await asyncio.open_unix_connection(str(self.path))
+        writer.write(json.dumps({"op": "status", "args": {}}).encode() + b"\n")
+        await writer.drain()
+        payload = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        writer.close()
+        from relayd import VERSION
+
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["daemon"], VERSION)
+
+    async def fake_daemon(self, reply):
+        """A hand-written socket that answers with ``reply``, whatever it is."""
+        import asyncio
+        import json
+
+        path = Path(self.folder.name) / f"fake-{abs(hash(repr(reply)))}.sock"
+
+        async def handler(reader, writer):
+            try:
+                await reader.readline()
+                writer.write(json.dumps(reply).encode() + b"\n")
+                await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_unix_server(handler, path=str(path))
+
+        async def shutdown():
+            server.close()
+            await server.wait_closed()
+
+        self.addAsyncCleanup(shutdown)
+        return ControlClient(path, timeout=5)
+
+    async def test_a_daemon_without_the_handshake_is_refused(self):
+        """This is the real 0.1.0-daemon case: no 'daemon' key in the reply."""
+        import asyncio
+
+        client = await self.fake_daemon(
+            {"ok": False, "error": "unknown operation 'cred.list'", "code": "control_error"}
+        )
+        with self.assertRaises(ControlError) as caught:
+            await asyncio.to_thread(client.call, "cred.list")
+        message = str(caught.exception)
+        self.assertIn("predates the version handshake", message)
+        self.assertIn("systemctl restart relayd", message)
+
+    async def test_a_daemon_with_the_wrong_version_is_refused(self):
+        import asyncio
+
+        client = await self.fake_daemon({"ok": True, "daemon": "0.0.9", "result": {}})
+        with self.assertRaises(ControlError) as caught:
+            await asyncio.to_thread(client.call, "status")
+        message = str(caught.exception)
+        self.assertIn("daemon is 0.0.9", message)
+        self.assertIn("systemctl restart relayd", message)
+
+    async def test_a_matching_daemon_is_accepted(self):
+        import asyncio
+
+        from relayd import VERSION
+
+        client = await self.fake_daemon({"ok": True, "daemon": VERSION, "result": {"fine": 1}})
+        self.assertEqual(await asyncio.to_thread(client.call, "status"), {"fine": 1})
+
     async def test_settings_changes_are_forwarded(self):
         result = await self.call("settings.set", probe_interval=30)
         self.assertEqual(result["changes"], {"probe_interval": 30})

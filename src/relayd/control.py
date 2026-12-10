@@ -13,6 +13,7 @@ from pathlib import Path
 import socket
 import stat
 
+from . import VERSION
 from .errors import ControlError, RelayError
 
 OPS = {
@@ -119,17 +120,37 @@ class ControlServer:
                 return
             request = json.loads(line)
             result = await self.dispatch(request)
-            payload = {"ok": True, "result": result}
+            payload = {"ok": True, "daemon": VERSION, "result": result}
         except RelayError as exc:
-            payload = {"ok": False, "error": str(exc), "code": exc.code}
+            payload = {"ok": False, "daemon": VERSION, "error": str(exc), "code": exc.code}
         except asyncio.LimitOverrunError:
-            payload = {"ok": False, "error": "request is too large", "code": "bad_request"}
+            payload = {
+                "ok": False,
+                "daemon": VERSION,
+                "error": "request is too large",
+                "code": "bad_request",
+            }
         except json.JSONDecodeError as exc:
-            payload = {"ok": False, "error": f"invalid request: {exc}", "code": "bad_request"}
+            payload = {
+                "ok": False,
+                "daemon": VERSION,
+                "error": f"invalid request: {exc}",
+                "code": "bad_request",
+            }
         except (TypeError, ValueError) as exc:
-            payload = {"ok": False, "error": f"invalid arguments: {exc}", "code": "bad_request"}
+            payload = {
+                "ok": False,
+                "daemon": VERSION,
+                "error": f"invalid arguments: {exc}",
+                "code": "bad_request",
+            }
         except Exception as exc:  # noqa: BLE001  (the daemon must answer, not die)
-            payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "code": "internal"}
+            payload = {
+                "ok": False,
+                "daemon": VERSION,
+                "error": f"{type(exc).__name__}: {exc}",
+                "code": "internal",
+            }
         finally:
             if payload is not None:
                 with contextlib.suppress(Exception):
@@ -143,7 +164,10 @@ class ControlServer:
             raise ControlError("request must be a JSON object")
         op = request.get("op")
         if op not in OPS:
-            raise ControlError(f"unknown operation {op!r}")
+            raise ControlError(
+                f"unknown operation {op!r}; this daemon is {VERSION} — "
+                "a newer relayctl needs a restarted relayd"
+            )
         args = request.get("args") or {}
         if not isinstance(args, dict):
             raise ControlError("args must be an object")
@@ -155,9 +179,30 @@ class ControlServer:
 
 
 class ControlClient:
+    """One request per connection, with a version handshake.
+
+    Every reply carries the daemon's version. A mismatch is refused outright:
+    a stale daemon answering a newer CLI is how ``unknown operation
+    'cred.list'`` used to happen, and no reply from it can be trusted to mean
+    what the caller thinks.
+    """
+
     def __init__(self, path=None, timeout=DEFAULT_TIMEOUT):
         self.path = Path(path) if path else default_socket()
         self.timeout = timeout
+        self.daemon_version = None
+
+    @staticmethod
+    def _mismatch(daemon):
+        if daemon is None:
+            return (
+                "the running relayd predates the version handshake, so it cannot be "
+                f"trusted. This relayctl is {VERSION}. Run: systemctl restart relayd"
+            )
+        return (
+            f"daemon is {daemon}, this relayctl is {VERSION}. "
+            "Run: systemctl restart relayd"
+        )
 
     def call(self, op, timeout=None, **args):
         if op not in OPS:
@@ -194,6 +239,13 @@ class ControlClient:
             payload = json.loads(line)
         except json.JSONDecodeError:
             raise ControlError("daemon sent a malformed answer") from None
+        daemon = payload.get("daemon")
+        self.daemon_version = daemon
         if not payload.get("ok"):
-            raise ControlError(payload.get("error") or "daemon reported an error")
+            error = payload.get("error") or "daemon reported an error"
+            if payload.get("code") == "internal" or "unknown operation" in str(error):
+                raise ControlError(f"{error} ({self._mismatch(daemon)})") from None
+            raise ControlError(error)
+        if daemon != VERSION:
+            raise ControlError(self._mismatch(daemon))
         return payload.get("result")

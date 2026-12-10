@@ -143,6 +143,8 @@ kept, and only new nodes are probed.
 | a secret is rotated | new one live at once, old one valid for the grace window |
 | someone guesses at a port | 407 is logged, and a source over budget stops being answered |
 | a new upstream is added | one config apply, ~100 ms engine restart, front drained and retried |
+| the daemon is older than this CLI | every call is refused with both versions and the restart command |
+| the configuration is wrong | exit 78, which stops systemd instead of retrying for ever |
 
 The watchdog is what takes a broken relay from "every port answers 502 until
 someone notices" to "back within ten seconds". Measured by killing the engine

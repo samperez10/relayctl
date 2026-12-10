@@ -206,6 +206,11 @@ tests/            203 unit tests + fakes (no network required)
   window so a running client survives while its row is replaced. A public bind
   without a secret is refused outright — there is no code path that serves an
   open relay.
+- **Version handshake.** Every control reply carries the daemon's version, and
+  the client refuses to act on a mismatch, naming both versions and the command
+  that fixes it. A stale daemon used to answer `unknown operation 'cred.list'`,
+  which read like a bug in the CLI. The header shows the daemon's version, not
+  the client's, so an old process cannot look current.
 - **Bounded resources.** Global and per-port tunnel caps, 64 KiB reads, 256 KiB
   write buffers, idle timeout, and two tasks per tunnel cancelled in `finally`.
 - **Failure isolation.** One bad upstream affects one port; one occupied port

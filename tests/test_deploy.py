@@ -44,8 +44,12 @@ class UnitFileTests(unittest.TestCase):
         self.assertEqual(self.unit["StartLimitIntervalSec"], "0")
         self.assertEqual(self.unit["StartLimitBurst"], "0")
 
-    def test_credential_comes_from_the_env_file(self):
-        self.assertEqual(self.unit["EnvironmentFile"], "/etc/relayd/relayd.env")
+    def test_credential_file_is_optional(self):
+        """A missing env file must not be fatal: every setting has a default."""
+        self.assertEqual(self.unit["EnvironmentFile"], "-/etc/relayd/relayd.env")
+
+    def test_a_configuration_error_stops_instead_of_looping(self):
+        self.assertEqual(self.unit["RestartPreventExitStatus"], "78")
 
     def test_read_write_paths_cover_everything_the_daemon_writes(self):
         self.assertEqual(self.unit["ProtectSystem"], "strict")

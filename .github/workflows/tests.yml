@@ -1,0 +1,35 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: src:tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: unit tests
+        run: python -m unittest discover -s tests -t tests -v
+
+      - name: bytes compile every module
+        run: python -m compileall -q src scripts tests
+
+      - name: shell syntax
+        run: |
+          for script in install.sh deploy/*.sh scripts/*.sh; do
+            [ -f "$script" ] || continue
+            echo "== $script"
+            bash -n "$script"
+          done

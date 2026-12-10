@@ -11,7 +11,11 @@ import sys
 
 from . import AUTHOR, VERSION
 from .control import ControlServer, default_root, default_socket
+from .errors import RelayError
 from .service import Service
+
+# sysexits.h: the unit maps this to a permanent stop, not a restart loop.
+EX_CONFIG = 78
 
 
 def _configure(verbose):
@@ -93,7 +97,16 @@ def main(argv=None):
     _configure(getattr(args, "verbose", False))
     if not hasattr(args, "root"):
         parser.error("run the daemon with: python -m relayd run")
-    return asyncio.run(_serve(args))
+    try:
+        return asyncio.run(_serve(args))
+    except RelayError as exc:
+        # A configuration fault is permanent: say so once and stop. The unit has
+        # RestartPreventExitStatus=78 so systemd does not retry for ever.
+        logging.getLogger("relayd").error("cannot start: %s", exc)
+        return EX_CONFIG
+    except OSError as exc:
+        logging.getLogger("relayd").error("cannot start: %s", exc)
+        return EX_CONFIG
 
 
 if __name__ == "__main__":

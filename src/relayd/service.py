@@ -842,6 +842,10 @@ class Service:
         engine = self.engine
         if engine is None or engine.running or self._restarting:
             return False
+        if not self._engine_ids:
+            # Nothing rendered yet (empty inventory): there is no engine to keep
+            # alive, and pretending to restart it every 10 s is just log noise.
+            return False
         self._restarting = True
         try:
             LOG.error(

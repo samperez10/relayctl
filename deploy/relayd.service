@@ -8,13 +8,17 @@ StartLimitBurst=0
 
 [Service]
 Type=simple
-EnvironmentFile=/etc/relayd/relayd.env
+# The leading '-' keeps a missing file from being fatal: every setting has a
+# default, and the daemon writes the file itself on first run.
+EnvironmentFile=-/etc/relayd/relayd.env
 WorkingDirectory=/opt/relayd
 Environment=PYTHONPATH=/opt/relayd/src
 ExecStart=/usr/bin/python3 -m relayd run --root /etc/relayd --socket /run/relayd.sock
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
+# Exit 78 means "the configuration is wrong": retrying cannot fix it.
+RestartPreventExitStatus=78
 LimitNOFILE=65535
 
 NoNewPrivileges=yes

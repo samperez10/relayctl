@@ -37,6 +37,8 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
     def install(self, running):
         self.service.engine = FakeEngine(running)
         self.service._apply_engine = self.apply
+        # A real daemon with slots has rendered at least one outbound.
+        self.service._engine_ids = {"vl-a"}
 
     async def test_dead_engine_is_restarted(self):
         self.install(running=False)
@@ -47,6 +49,12 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_engine_is_left_alone(self):
         self.install(running=True)
+        self.assertFalse(await self.service._engine_guard())
+        self.assertEqual(self.calls, 0)
+
+    async def test_empty_inventory_is_not_treated_as_a_dead_engine(self):
+        self.install(running=False)
+        self.service._engine_ids = set()
         self.assertFalse(await self.service._engine_guard())
         self.assertEqual(self.calls, 0)
 
