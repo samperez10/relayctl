@@ -1,6 +1,6 @@
 [package]
 name = "relayd-tui"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["xnote12"]
 description = "Full-screen menu for relayd: ports, nodes, secrets, live tunnels"
@@ -20,3 +20,4 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"

@@ -80,6 +80,16 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(selectors["sel1"]["default"], self.nodes[1].tag)
         self.assertEqual(second.socks_port, 4102)
 
+    def test_dynamic_pool_size_limits_inbounds_and_reserves_probe_ports(self):
+        slot = self.table.add(4013, self.nodes[0].id)
+        render = self.engine.render(self.nodes, self.state.slots, pool_size=32)
+        self.assertEqual(len(render.config["inbounds"]), 32)
+        self.assertEqual(len(render.config["route"]["rules"]), 32)
+        self.assertIn(slot.socks_port, render.selectors)
+        # Top 4 ports (4197..4200) are reserved for standby probes.
+        for probe_port in range(DEFAULT_SOCKS_HIGH - 3, DEFAULT_SOCKS_HIGH + 1):
+            self.assertIn(probe_port, render.selectors)
+
     def test_slot_pointing_outside_the_node_set_is_refused(self):
         self.table.add(4013, self.nodes[0].id)
         with self.assertRaises(EngineError) as caught:
@@ -117,7 +127,22 @@ class RenderTests(unittest.TestCase):
             self.assertIn(rule["outbound"], tags)
             self.assertEqual(len(rule["inbound"]), 1)
         self.assertFalse(render.config["route"]["auto_detect_interface"])
-        self.assertTrue(render.config["experimental"]["clash_api"]["external_controller"])
+        clash = render.config["experimental"]["clash_api"]
+        self.assertTrue(clash["external_controller"])
+        self.assertTrue(clash["secret"])
+
+    def test_httpupgrade_and_hy2_obfs_outbounds(self):
+        from relayd.nodes import make_node
+
+        hu = make_node(
+            f"vless://{support.UUID}@1.2.3.4:443?security=tls&type=httpupgrade&path=/up&host=cdn.example"
+        )
+        out_hu = outbound_for(hu)
+        self.assertEqual(out_hu["transport"], {"type": "httpupgrade", "path": "/up", "host": "cdn.example"})
+
+        hy = make_node("hy2://pw@1.2.3.4:443?sni=h.example&obfs=salamander&obfs-password=obfspw")
+        out_hy = outbound_for(hy)
+        self.assertEqual(out_hy["obfs"], {"type": "salamander", "password": "obfspw"})
 
     def test_tag_helpers(self):
         self.assertEqual(inbound_tag(0), "s0")

@@ -15,6 +15,7 @@ import base64
 import contextlib
 import hmac
 import logging
+import socket
 import time
 from dataclasses import dataclass
 from functools import partial
@@ -25,6 +26,7 @@ from .net import socks_connect
 
 LOG = logging.getLogger("relayd")
 CHUNK = 65536
+MAX_TRACKED_PEERS = 4096
 LOOPBACK = {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"}
 
 
@@ -51,29 +53,38 @@ class Credential:
     loopback development bind and is refused on a public address.
     """
 
-    __slots__ = ("user", "passwords", "anonymous")
+    __slots__ = ("user", "passwords", "expiring", "anonymous", "_prefix")
 
-    def __init__(self, user="", passwords=(), anonymous=False):
+    def __init__(self, user="", passwords=(), anonymous=False, *, expiring=()):
         self.user = user or ""
         self.passwords = tuple(secret for secret in passwords if secret)
+        self.expiring = tuple(
+            (str(secret), float(until)) for secret, until in expiring if secret
+        )
         self.anonymous = bool(anonymous)
+        self._prefix = self.user.encode() + b":"
 
     @property
     def enabled(self):
-        return self.anonymous or bool(self.passwords)
+        return self.anonymous or bool(self.passwords) or bool(self.expiring)
 
-    def accepts(self, head):
+    def accepts(self, head, now=None):
         if self.anonymous:
             return True
-        if not self.passwords:
+        if not self.passwords and not self.expiring:
             return False
         supplied = self._token(head)
         if supplied is None:
             return False
-        prefix = self.user.encode() + b":"
+        prefix = self._prefix
         for password in self.passwords:
             if hmac.compare_digest(supplied, prefix + password.encode()):
                 return True
+        if self.expiring:
+            now = time.time() if now is None else now
+            for password, until in self.expiring:
+                if now < until and hmac.compare_digest(supplied, prefix + password.encode()):
+                    return True
         return False
 
     @staticmethod
@@ -95,6 +106,8 @@ class Credential:
 class Front:
     """Listener manager and tunnel pump."""
 
+    kind = "python"
+
     def __init__(self, limits=None, on_tunnel=None):
         self.limits = limits or Limits()
         self.on_tunnel = on_tunnel
@@ -105,10 +118,20 @@ class Front:
         self._global = asyncio.Semaphore(self.limits.global_cap)
         self._tunnels = 0
         self._port_tunnels = {}
+        self._errors_502 = {}
+        self._tasks = set()
         self._fails = {}
         self._reject_log = {}
         self.rejected = 0
         self.failed = {}
+
+    @property
+    def pid(self):
+        return None
+
+    @property
+    def running(self):
+        return True
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -250,15 +273,25 @@ class Front:
 
     async def stop(self):
         await self.stop_accepting()
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     # -- one connection -----------------------------------------------------
 
     async def _handle(self, key, reader, writer):
+        task = asyncio.current_task()
+        if task is not None:
+            self._tasks.add(task)
         self._tunnels += 1
         self._port_tunnels[key] = self._port_tunnels.get(key, 0) + 1
         try:
             await self._serve(key, reader, writer)
         finally:
+            if task is not None:
+                self._tasks.discard(task)
             self._tunnels -= 1
             remaining = self._port_tunnels.get(key, 1) - 1
             if remaining > 0:
@@ -296,6 +329,7 @@ class Front:
         tunnel = method == "CONNECT"
         if tunnel:
             host, _, port_text = target.rpartition(":")
+            host = host.strip("[]")
             try:
                 port = int(port_text)
             except ValueError:
@@ -312,7 +346,14 @@ class Front:
             path = parsed.path or "/"
             if parsed.query:
                 path += "?" + parsed.query
-            request = f"{method} {path} HTTP/1.1\r\n".encode("latin-1") + rest
+            # Strip hop-by-hop proxy headers so credentials never leak upstream.
+            clean_headers = []
+            for header_line in rest.split(b"\r\n"):
+                hname = header_line.partition(b":")[0].strip().lower()
+                if hname in (b"proxy-authorization", b"proxy-connection"):
+                    continue
+                clean_headers.append(header_line)
+            request = f"{method} {path} HTTP/1.1\r\n".encode("latin-1") + b"\r\n".join(clean_headers)
         if not host or not 0 < port < 65536:
             await self._respond(writer, b"400 Bad Request")
             return
@@ -323,14 +364,41 @@ class Front:
             return
 
         gate = self._gates.get(key)
+        wait_cap = max(0.5, self.limits.dial)
         try:
-            async with self._global:
-                if gate is None:
-                    upstream = await self._dial(socks_port, host, port)
-                else:
-                    async with gate:
-                        upstream = await self._dial(socks_port, host, port)
+            await asyncio.wait_for(self._global.acquire(), wait_cap)
+        except asyncio.TimeoutError:
+            await self._respond(
+                writer, b"503 Service Unavailable", extra=b"X-Relay: busy\r\n"
+            )
+            return
+        try:
+            if gate is not None:
+                try:
+                    await asyncio.wait_for(gate.acquire(), wait_cap)
+                except asyncio.TimeoutError:
+                    await self._respond(
+                        writer, b"503 Service Unavailable", extra=b"X-Relay: slot-busy\r\n"
+                    )
+                    return
+                try:
+                    await self._relay_tunnel(
+                        key, socks_port, host, port, tunnel, request, reader, writer
+                    )
+                finally:
+                    gate.release()
+            else:
+                await self._relay_tunnel(
+                    key, socks_port, host, port, tunnel, request, reader, writer
+                )
+        finally:
+            self._global.release()
+
+    async def _relay_tunnel(self, key, socks_port, host, port, tunnel, request, reader, writer):
+        try:
+            upstream = await self._dial(socks_port, host, port)
         except (FrontError, OSError, asyncio.TimeoutError):
+            self._errors_502[key] = self._errors_502.get(key, 0) + 1
             await self._respond(writer, b"502 Bad Gateway")
             return
 
@@ -367,31 +435,42 @@ class Front:
 
     async def _pump(self, client_reader, client_writer, up_reader, up_writer):
         idle = self.limits.idle
+        half_close_grace = min(30.0, idle)
 
         async def pipe(source, sink):
             while True:
                 data = await asyncio.wait_for(source.read(CHUNK), idle)
                 if not data:
+                    with contextlib.suppress(Exception):
+                        if sink.can_write_eof():
+                            sink.write_eof()
                     return
                 sink.write(data)
                 await asyncio.wait_for(sink.drain(), idle)
 
-        tasks = [
-            asyncio.ensure_future(pipe(client_reader, up_writer)),
-            asyncio.ensure_future(pipe(up_reader, client_writer)),
-        ]
+        t1 = asyncio.create_task(pipe(client_reader, up_writer))
+        t2 = asyncio.create_task(pipe(up_reader, client_writer))
+        tasks = [t1, t2]
         try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            errored = any(task.cancelled() or task.exception() is not None for task in done)
+            if not errored and pending:
+                # One direction closed cleanly (FIN); let the reverse direction
+                # finish draining in-flight response bytes instead of truncating.
+                await asyncio.wait(pending, timeout=half_close_grace)
         finally:
             for task in tasks:
-                task.cancel()
+                if not task.done():
+                    task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    def _reject(self, key, writer, *, reason):
+    async def _reject(self, key, writer, *, reason):
         """Count, log (rate limited) and challenge a refused CONNECT."""
         peer = writer.get_extra_info("peername") or ("?", 0)
         address = peer[0] if peer else "?"
         now = time.monotonic()
+        if len(self._fails) >= MAX_TRACKED_PEERS:
+            self._prune_peers(now)
         count, started = self._fails.get(address, (0, now))
         if now - started > self.limits.auth_fail_window:
             count, started = 0, now
@@ -406,17 +485,39 @@ class Front:
                 key[1],
                 self.rejected,
             )
-        if self._over_budget(writer):
+        if self._over_budget(writer, now=now):
             # Stop answering a source that is guessing: every response is a
             # free oracle. The caller closes the connection.
-            return None
-        return self._respond(
+            return
+        await self._respond(
             writer,
             b"407 Proxy Authentication Required",
             extra=b'Proxy-Authenticate: Basic realm="relayd"\r\n',
         )
 
-    def _over_budget(self, writer):
+    def _prune_peers(self, now):
+        window = self.limits.auth_fail_window
+        stale_fails = [
+            addr for addr, (_, started) in self._fails.items() if now - started > window
+        ]
+        for addr in stale_fails:
+            self._fails.pop(addr, None)
+        stale_logs = [
+            addr for addr, ts in self._reject_log.items() if now - ts > max(60.0, window)
+        ]
+        for addr in stale_logs:
+            self._reject_log.pop(addr, None)
+        # Hard cap against coordinated flood from >4096 distinct IPs.
+        if len(self._fails) >= MAX_TRACKED_PEERS:
+            excess = len(self._fails) - (MAX_TRACKED_PEERS // 2)
+            for addr in list(self._fails)[:excess]:
+                self._fails.pop(addr, None)
+        if len(self._reject_log) >= MAX_TRACKED_PEERS:
+            excess = len(self._reject_log) - (MAX_TRACKED_PEERS // 2)
+            for addr in list(self._reject_log)[:excess]:
+                self._reject_log.pop(addr, None)
+
+    def _over_budget(self, writer, *, now=None):
         """True when this source has burned its auth-failure budget."""
         peer = writer.get_extra_info("peername") or ("?", 0)
         address = peer[0] if peer else "?"
@@ -424,19 +525,24 @@ class Front:
         if entry is None:
             return False
         count, started = entry
-        if time.monotonic() - started > self.limits.auth_fail_window:
+        now = time.monotonic() if now is None else now
+        if now - started > self.limits.auth_fail_window:
             self._fails.pop(address, None)
             return False
         return count >= self.limits.auth_fail_limit
 
     def _tune(self, writer):
         with contextlib.suppress(Exception):
-            import socket
-
             transport = writer.transport
             transport.set_write_buffer_limits(high=self.limits.high_water)
             sock = writer.get_extra_info("socket")
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            for opt, val in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 4)):
+                flag = getattr(socket, opt, None)
+                if flag is not None:
+                    with contextlib.suppress(OSError):
+                        sock.setsockopt(socket.IPPROTO_TCP, flag, val)
 
     @staticmethod
     async def _respond(writer, status, extra=b""):

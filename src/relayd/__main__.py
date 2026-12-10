@@ -31,6 +31,7 @@ async def _serve(args):
     service = Service(
         root,
         binary=args.binary,
+        front_binary=args.front_binary,
         api_port=args.api_port,
         username=args.user,
         password=args.password or None,
@@ -39,18 +40,47 @@ async def _serve(args):
     )
     await service.start()
     control = ControlServer(socket_path, service)
-    await control.start()
+    try:
+        await control.start()
+    except BaseException:
+        await service.stop()
+        raise
     logging.getLogger("relayd").warning(
-        "relayd %s listening on %s, control socket %s", VERSION, ",", socket_path
+        "relayd %s listening on %s, control socket %s",
+        VERSION,
+        service.settings.bind_ip,
+        socket_path,
     )
     stop = asyncio.Event()
+    reload_tasks = set()
     loop = asyncio.get_running_loop()
+
+    def _on_reload():
+        if reload_tasks:
+            return
+
+        async def _do_reload():
+            try:
+                await service.reload()
+            except Exception:  # noqa: BLE001
+                logging.getLogger("relayd").exception("SIGHUP reload failed")
+
+        task = asyncio.create_task(_do_reload(), name="relayd-reload")
+        reload_tasks.add(task)
+        task.add_done_callback(reload_tasks.discard)
+
     for name in ("SIGINT", "SIGTERM"):
         with contextlib.suppress(NotImplementedError, AttributeError, ValueError):
             loop.add_signal_handler(getattr(signal, name), stop.set)
+    with contextlib.suppress(NotImplementedError, AttributeError, ValueError):
+        loop.add_signal_handler(signal.SIGHUP, _on_reload)
     try:
         await stop.wait()
     finally:
+        for task in list(reload_tasks):
+            task.cancel()
+        if reload_tasks:
+            await asyncio.gather(*reload_tasks, return_exceptions=True)
         await control.stop()
         await service.stop()
     return 0
@@ -67,6 +97,11 @@ def main(argv=None):
         "--binary",
         default=os.environ.get("RELAYD_BINARY", "sing-box"),
         help="engine binary",
+    )
+    run.add_argument(
+        "--front-binary",
+        default=os.environ.get("RELAYD_FRONT_BINARY", None),
+        help="Rust data-plane binary (default: auto-detect relayd-front, or 'python' to force Python front)",
     )
     run.add_argument("--api-port", type=int, default=None)
     run.add_argument("--user", default=os.environ.get("RELAYD_USER", "relayd"))

@@ -126,11 +126,21 @@ def command_logs(client, *_):
         print(result.stdout.rstrip() or "  (no journal entries)")
     except (OSError, subprocess.SubprocessError):
         print("  journalctl is not available here")
-    engine_log = Path("/etc/relayd/engine.log")
+    root = "/etc/relayd"
+    with __import__("contextlib").suppress(RelayError, KeyError, TypeError):
+        status = client.call("status")
+        if isinstance(status, dict) and status.get("root"):
+            root = str(status["root"])
+    engine_log = Path(root) / "engine.log"
     if engine_log.exists():
         print("  -- engine.log --")
         try:
-            tail = engine_log.read_text(errors="replace").splitlines()[-20:]
+            with open(engine_log, "rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(0, size - 65536))
+                chunk = handle.read().decode("utf-8", "replace")
+            tail = chunk.splitlines()[-20:]
             print("\n".join(f"  {line}" for line in tail))
         except OSError as exc:
             print(f"  unreadable: {exc}")

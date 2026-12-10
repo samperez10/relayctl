@@ -1,17 +1,14 @@
- relayd 0.2.0 by xnote12 · 25 ports · 112 nodes · engine up · 3 tunnels · 2 refused · user relayd
-
- relayd › nodes                                            the inventory, ranked by measured latency
-  1/6 · filter: none
-  NODE                             TIER       SCHEME   SERVER            LAT     SCORE   STATE
-  ──────────────────────────────────────────────────────────────────────────────────────────────────
-▸ vl-159-195-213-154               free       vless    159.195.213.154   1.8s    97.2    ready
-  vl-152-53-127-196                free       vless    152.53.127.196    2.0s    96.9    ready
-  vl-94-16-104-34                  premium    vless    94.16.104.34      2.0s    96.8    in use
-  vl-152-53-236-22                 free       vless    152.53.236.22     2.0s    96.7    ready
-  vl-185-253-117-147               premium    vless    185.253.117.147   2.1s    94.1    ready
-  vl-146-59-83-117                 premium    vless    146.59.83.117     3.3s    88.4    in use
-
-  p probe  P all  e on/off  x remove  i import  u uri   1-9 screens  ? help  ctrl-p palette  q quit
+ relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m
+ 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  1/6 · tier: all · sort: score · filter: none
+  NODE                            TIER       SCHEME   SERVER               LAT  SCORE▼  STATE
+▸ vl-159-195-213-154              free       vless    159.195.213.154     1.8s    97.2  ready
+  vl-152-53-127-196               free       vless    152.53.127.196      2.0s    96.9  ready
+  vl-94-16-104-34                 premium    vless    94.16.104.34        2.0s    96.8  in use
+  vl-152-53-236-22                free       vless    152.53.236.22       2.0s    96.7  ready
+  vl-185-253-117-147              premium    vless    185.253.117.147     2.1s    94.1  ready
+  vl-146-59-83-117                premium    vless    146.59.83.117       3.3s    88.4  in use
 
 
 
@@ -20,3 +17,6 @@
 
 
 
+
+
+  p probe  P all  b bind  e on/off  x rm  s sort  t tier  i imp  u uri   ? help  q quit

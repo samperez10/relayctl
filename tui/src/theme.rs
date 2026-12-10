@@ -2,6 +2,7 @@
 //! ASCII. Nothing here knows about layout.
 
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::border;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Depth {
@@ -71,6 +72,36 @@ impl Theme {
 
     pub fn strong(&self) -> Style {
         Style::default().add_modifier(Modifier::BOLD)
+    }
+
+    pub fn selected_row(&self) -> Style {
+        match self.depth {
+            Depth::True => Style::default()
+                .bg(Color::Rgb(0x1e, 0x29, 0x3b))
+                .add_modifier(Modifier::BOLD),
+            Depth::Ansi256 => Style::default()
+                .bg(Color::Indexed(236))
+                .add_modifier(Modifier::BOLD),
+            Depth::Ansi16 => Style::default().add_modifier(Modifier::BOLD),
+            Depth::None => Style::default().add_modifier(Modifier::BOLD),
+        }
+    }
+
+    pub fn border_set(&self) -> border::Set {
+        if self.ascii {
+            border::Set {
+                top_left: "+",
+                top_right: "+",
+                bottom_left: "+",
+                bottom_right: "+",
+                vertical_left: "|",
+                vertical_right: "|",
+                horizontal_top: "-",
+                horizontal_bottom: "-",
+            }
+        } else {
+            border::PLAIN
+        }
     }
 
     pub fn marker(&self) -> &'static str {

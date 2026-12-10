@@ -1,22 +1,22 @@
- relayd 0.2.0 by xnote12 · 25 ports · 112 nodes · engine up · 3 tunnels · 2 refused · user relayd
+ relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m
+ 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  PORT  NODE                              EXIT                LAT  TIER       STATE     PATH   SESS
+▸ 4001  ss-amsterdam-ii                   108.181.59.57     268ms  ss         ● up      pass      1
+  4002  ss-ashburn-ii                     108.181.133.97    305ms  ss         ● up      pass      0
+  4013  vl-139-99-202-40                  139.99.202.40     196ms  premium    ● up      pass      2
+  4025  vl-146-59-83-117                  146.59.83.117     318ms  premium    ● up      pass      0
 
- relayd › ports                                       every public port, its upstream and its health
-  PORT  NODE                               EXIT             LAT     TIER       STATE     PATH   SESS
-  ──────────────────────────────────────────────────────────────────────────────────────────────────
-▸ 4001  ss-amsterdam-ii                    108.181.59.57    268ms   ss         ● up      pass   1
-  4002  ss-ashburn-ii                      108.181.133.97   305ms   ss         ● up      pass   0
-  4013  vl-139-99-202-40                   139.99.202.40    196ms   premium    ● up      pass   2
-  4025  vl-146-59-83-117                   146.59.83.117    318ms   premium    ● up      pass   0
-  ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
   ss-amsterdam-ii · ss
   exit 108.181.59.57 · path pass 968ms · engine port 4101 · 1 live
   backups  vl-85-122-114-42  vl-149-33-13-11  vl-37-27-219-241
-
-  ⏎ open  a add  m move  d remove  p pin  c path  y show   ? help  q quit
-
-
-
-
-
-
-
+  ⏎ open  a add  m move  d rm  p pin  r rot  s sort  c path  y copy   ? help  ctrl-p palette  q quit

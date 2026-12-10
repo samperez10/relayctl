@@ -1,12 +1,9 @@
- relayd 0.2.0 by xnote12 · 25 ports · 112 nodes · engine up · 3 tunnels · 2 refused · user relayd
-
- relayd › firewall                                                the rules the assigned range needs
-  ufw allow from 35.94.50.168 to any port 4001:4100 proto tcp
+ relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m
+ 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
+────────────────────────────────────────────────────────────────────────────────────────────────────
+▸ ufw allow from 35.94.50.168 to any port 4001:4100 proto tcp
   cloud firewall: allow TCP 4001-4100 from 35.94.50.168
 
-  applying this is privileged: run it yourself
-
-  c copy rule   1-9 screens  ? help  ctrl-p palette  q quit
 
 
 
@@ -20,3 +17,6 @@
 
 
 
+
+  applying this is privileged: run it yourself (press c to copy)
+  c copy rule  ⏎ show  R refresh   ? help  ctrl-p palette  q quit

@@ -1,10 +1,6 @@
-//! Wire types. Every field is optional on the way in: the daemon is a separate
-//! program with its own version, so a missing key must degrade, never panic.
-//!
-//! These mirror the daemon's JSON exactly, including fields no screen reads yet
-//! (`uptime_s`, `recent_swaps`, `binary`, ...). Keeping them is what makes a
-//! future screen a paint job rather than a protocol change.
-#![allow(dead_code)]
+//! Wire types deserialized from the daemon's Unix control socket.
+//! Every field defaults gracefully so a minor daemon/client mismatch degrades
+//! instead of panicking.
 
 use serde::Deserialize;
 
@@ -17,43 +13,27 @@ pub struct Engine {
     #[serde(default)]
     pub running: bool,
     #[serde(default)]
-    pub binary: String,
-    #[serde(default)]
-    pub api_port: u16,
-    #[serde(default)]
     pub outbounds: usize,
     #[serde(default)]
-    pub pid: Option<u32>,
+    pub rss_mb: Option<f64>,
+    #[serde(default)]
+    pub open_fds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Front {
     #[serde(default)]
-    pub bind_ip: String,
-    #[serde(default)]
-    pub ports: Vec<u16>,
-    #[serde(default)]
     pub tunnels: usize,
     #[serde(default)]
-    pub authenticated: bool,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct Swap {
+    pub username: String,
     #[serde(default)]
-    pub port: u16,
-    #[serde(default)]
-    pub old: String,
-    #[serde(default)]
-    pub new: String,
+    pub rejected: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Status {
     #[serde(default)]
     pub version: String,
-    #[serde(default)]
-    pub pid: Option<u32>,
     #[serde(default)]
     pub uptime_s: u64,
     #[serde(default)]
@@ -67,13 +47,29 @@ pub struct Status {
     #[serde(default)]
     pub front: Front,
     #[serde(default)]
-    pub public_host: String,
-    #[serde(default)]
     pub username: String,
     #[serde(default)]
     pub rejected: u64,
     #[serde(default)]
-    pub recent_swaps: Vec<Swap>,
+    pub memory_mb: Option<f64>,
+}
+
+impl Status {
+    pub fn effective_username(&self) -> &str {
+        if !self.username.is_empty() {
+            &self.username
+        } else {
+            &self.front.username
+        }
+    }
+
+    pub fn effective_rejected(&self) -> u64 {
+        if self.rejected > 0 {
+            self.rejected
+        } else {
+            self.front.rejected
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -81,19 +77,13 @@ pub struct PortRow {
     #[serde(default)]
     pub port: u16,
     #[serde(default)]
-    pub bind_ip: String,
-    #[serde(default)]
     pub socks_port: u16,
     #[serde(default)]
     pub node: String,
     #[serde(default)]
-    pub label: String,
-    #[serde(default)]
     pub tier: String,
     #[serde(default)]
     pub scheme: String,
-    #[serde(default)]
-    pub server: String,
     #[serde(default)]
     pub exit_ip: String,
     #[serde(default)]
@@ -114,8 +104,6 @@ pub struct PortRow {
     pub backups: Vec<String>,
     #[serde(default)]
     pub tunnels: u64,
-    #[serde(default = "yes")]
-    pub configured: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -141,15 +129,9 @@ pub struct NodeRow {
     #[serde(default)]
     pub latency_ms: Option<f64>,
     #[serde(default)]
-    pub exit_ip: String,
-    #[serde(default)]
-    pub failures: u64,
-    #[serde(default)]
     pub quarantined: bool,
     #[serde(default)]
     pub score: f64,
-    #[serde(default)]
-    pub chain_ok: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -162,8 +144,6 @@ pub struct Connection {
     pub host: String,
     #[serde(default)]
     pub destination: String,
-    #[serde(default)]
-    pub source: String,
     #[serde(default)]
     pub upload: u64,
     #[serde(default)]
@@ -219,21 +199,4 @@ pub struct ProbeRow {
     pub error: String,
     #[serde(default)]
     pub exit_ip: String,
-}
-
-/// What `node.import` and `node.add` answer with.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ImportResult {
-    #[serde(default)]
-    pub added_count: usize,
-    #[serde(default)]
-    pub duplicates: usize,
-    #[serde(default)]
-    pub skipped_count: usize,
-    #[serde(default)]
-    pub created: bool,
-    #[serde(default)]
-    pub node: String,
-    #[serde(default)]
-    pub enabled: bool,
 }

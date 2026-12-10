@@ -88,11 +88,15 @@ class Settings:
     auth_grace: int = 900
     auto_swap: bool = True
     max_outbounds: int = 200
+    inbound_pool_size: int = 32
+    standby_probes_per_round: int = 3
+    max_swaps_per_hour: int = 3
     api_port: int = 19190
     bind_ip: str = "0.0.0.0"
     public_host: str = ""
     allow_from: tuple[str, ...] = ()
     probe_url: str = DEFAULT_PROBE_URL
+    canary_url: str = DEFAULT_PROBE_URL
     chain_url: str = DEFAULT_CHAIN_URL
     chain_markers: tuple[str, ...] = DEFAULT_CHAIN_MARKERS
     chain_blockers: tuple[str, ...] = DEFAULT_CHAIN_BLOCKERS
@@ -109,12 +113,19 @@ class Settings:
         self.auth_grace = _as_int(self.auth_grace, 900, low=0, high=86400)
         self.auto_swap = bool(self.auto_swap)
         self.max_outbounds = _as_int(self.max_outbounds, 200, low=1, high=1000)
+        self.inbound_pool_size = _as_int(self.inbound_pool_size, 32, low=8, high=100)
+        self.standby_probes_per_round = _as_int(
+            self.standby_probes_per_round, 3, low=0, high=20
+        )
+        self.max_swaps_per_hour = _as_int(self.max_swaps_per_hour, 3, low=1, high=60)
         self.api_port = _as_int(self.api_port, 19190, low=1024, high=65535)
         self.allow_from = _as_tuple(self.allow_from, ())
         self.chain_markers = _as_tuple(self.chain_markers, DEFAULT_CHAIN_MARKERS)
         self.chain_blockers = _as_tuple(self.chain_blockers, DEFAULT_CHAIN_BLOCKERS)
         if not str(self.bind_ip).strip():
             self.bind_ip = "0.0.0.0"
+        if not str(self.canary_url).strip():
+            self.canary_url = DEFAULT_PROBE_URL
         return self
 
     def to_dict(self):
@@ -132,11 +143,15 @@ class Settings:
                 "auth_grace",
                 "auto_swap",
                 "max_outbounds",
+                "inbound_pool_size",
+                "standby_probes_per_round",
+                "max_swaps_per_hour",
                 "api_port",
                 "bind_ip",
                 "public_host",
                 "allow_from",
                 "probe_url",
+                "canary_url",
                 "chain_url",
                 "chain_markers",
                 "chain_blockers",
@@ -379,11 +394,13 @@ class StatsStore:
         self.path = Path(path)
         self.updated_at = 0.0
         self._health = {}
+        self._dirty = False
 
     def load(self):
         payload = read_json(self.path, None)
         if not isinstance(payload, dict):
             self._health = {}
+            self._dirty = False
             return self
         entries = payload.get("health")
         self._health = {}
@@ -391,16 +408,22 @@ class StatsStore:
             for key, value in entries.items():
                 self._health[str(key)] = Health.from_dict(value)
         self.updated_at = _as_float(payload.get("updated_at"), 0.0)
+        self._dirty = False
         return self
 
-    def save(self):
+    def save(self, *, force=False):
+        if not force and not self._dirty and self.path.exists():
+            return self
         self.updated_at = time.time()
         payload = {
             "version": STATS_VERSION,
             "updated_at": self.updated_at,
             "health": {key: value.to_dict() for key, value in self._health.items()},
         }
-        write_atomic(self.path, json.dumps(payload, indent=1) + "\n")
+        # stats.json is ephemeral probe telemetry; atomic replace without fsync
+        # avoids stalling active tunnels on shared droplet SSDs every 60 s.
+        write_atomic(self.path, json.dumps(payload, separators=(",", ":")) + "\n", sync=False)
+        self._dirty = False
         return self
 
     def health(self, fingerprint):
@@ -423,6 +446,7 @@ class StatsStore:
             entry.latency_ms = float(latency_ms)
         if exit_ip:
             entry.exit_ip = str(exit_ip)
+        self._dirty = True
         return entry
 
     def failure(self, fingerprint, *, error, threshold, cooldown, now=None):
@@ -434,6 +458,7 @@ class StatsStore:
         entry.last_error = str(error)[:200]
         if entry.failures >= threshold:
             entry.quarantined_until = now + cooldown
+        self._dirty = True
         return entry
 
     def set(self, fingerprint, **fields):
@@ -441,6 +466,7 @@ class StatsStore:
         for name, value in fields.items():
             if hasattr(entry, name):
                 setattr(entry, name, value)
+                self._dirty = True
         return entry
 
     def prune(self, fingerprints):
@@ -448,4 +474,6 @@ class StatsStore:
         removed = [key for key in self._health if key not in keep]
         for key in removed:
             del self._health[key]
+        if removed:
+            self._dirty = True
         return len(removed)

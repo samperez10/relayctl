@@ -1,12 +1,8 @@
- relayd 0.2.0 by xnote12 · 25 ports · 112 nodes · engine up · 3 tunnels · 2 refused · user relayd
-
- relayd › check                                      liveness of each port, or the whole public path
-  4001 ok   268ms              4013 ok   196ms              4025 FAIL connection refus…
-  4002 ok   305ms              4019 ok   1.9s
-
-  5 ports · 1 failed
-
-  l liveness  c full path  R again   1-9 screens  ? help  ctrl-p palette  q quit
+ relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m
+ 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
+────────────────────────────────────────────────────────────────────────────────────────────────────
+▸ 4001 ok   268ms                4013 ok   196ms                4025 FAIL connection refused
+  4002 ok   305ms                4019 ok   1.9s
 
 
 
@@ -20,3 +16,7 @@
 
 
 
+
+
+  5 ports · 1 failed · enter on a port to read full error
+  ⏎ detail  l liveness  c full path   ? help  ctrl-p palette  q quit

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import ipaddress
 
 
 async def origin(reader, writer):
@@ -50,19 +51,25 @@ async def _pump(a_reader, a_writer, b_reader, b_writer):
         while True:
             data = await source.read(65536)
             if not data:
+                with suppress(Exception):
+                    if sink.can_write_eof():
+                        sink.write_eof()
                 return
             sink.write(data)
             await sink.drain()
 
     tasks = [
-        asyncio.ensure_future(pipe(a_reader, b_writer)),
-        asyncio.ensure_future(pipe(b_reader, a_writer)),
+        asyncio.create_task(pipe(a_reader, b_writer)),
+        asyncio.create_task(pipe(b_reader, a_writer)),
     ]
     try:
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if pending and not any(t.cancelled() or t.exception() is not None for t in done):
+            await asyncio.wait(pending, timeout=5.0)
     finally:
         for task in tasks:
-            task.cancel()
+            if not task.done():
+                task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
@@ -105,8 +112,7 @@ class FakeSocks:
                 length = (await reader.readexactly(1))[0]
                 host = (await reader.readexactly(length)).decode()
             else:
-                await reader.readexactly(16)
-                host = "::1"
+                host = str(ipaddress.IPv6Address(await reader.readexactly(16)))
             port = int.from_bytes(await reader.readexactly(2), "big")
             self.requests.append((host, port))
             up_reader, up_writer = await asyncio.open_connection(

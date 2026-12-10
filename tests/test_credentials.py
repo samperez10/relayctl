@@ -97,11 +97,22 @@ class StoreTests(unittest.TestCase):
 
     def test_legacy_password_is_accepted_until_it_expires(self):
         self.store.ensure(4013)
-        self.store.adopt_legacy("old-shared", grace=600, now=1000.0)
+        self.assertTrue(self.store.adopt_legacy("old-shared", grace=600, now=1000.0))
         self.assertTrue(self.store.accepts(4013, "old-shared", now=1500))
         self.assertTrue(self.store.accepts(4014, "old-shared", now=1500))
         self.assertFalse(self.store.accepts(4013, "old-shared", now=1601))
         self.assertFalse(self.store.legacy_active(now=1601))
+
+    def test_adopt_legacy_is_idempotent_across_restarts(self):
+        self.store.ensure(4013)
+        self.assertTrue(self.store.adopt_legacy("old-shared", grace=600, now=1000.0))
+        self.store.save()
+        # Expire it, save, reload, and simulate daemon restart with the same env var.
+        self.assertTrue(self.store.expire(now=2000.0))
+        self.store.save()
+        reloaded = CredentialStore(self.path).load()
+        self.assertFalse(reloaded.adopt_legacy("old-shared", grace=600, now=2100.0))
+        self.assertFalse(reloaded.accepts(4013, "old-shared", now=2100.0))
 
     def test_lines_are_formed_from_each_port(self):
         self.store.ensure(4001)

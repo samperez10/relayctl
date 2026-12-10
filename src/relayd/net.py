@@ -26,6 +26,14 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 MAX_HEADER = 32 * 1024
+_SSL_CONTEXT = None
+
+
+def _default_ssl_context():
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
 
 REPLIES = {
     1: "general SOCKS failure",
@@ -54,38 +62,43 @@ def _address(host):
 
 async def socks_connect(socks_port, host, port, *, timeout=8.0, proxy_host="127.0.0.1"):
     """Open a TCP stream to ``host:port`` through the engine's SOCKS inbound."""
+    writer = None
     try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(proxy_host, socks_port), timeout
-        )
-    except (OSError, asyncio.TimeoutError) as exc:
-        raise SocksError(f"engine port {socks_port} is unreachable: {exc}") from None
-    try:
-        writer.write(b"\x05\x01\x00")
-        await writer.drain()
-        greeting = await asyncio.wait_for(reader.readexactly(2), timeout)
-        if greeting != b"\x05\x00":
-            raise SocksError("engine refused the SOCKS5 greeting")
-        writer.write(b"\x05\x01\x00" + _address(host) + struct.pack("!H", port))
-        await writer.drain()
-        head = await asyncio.wait_for(reader.readexactly(4), timeout)
-        if head[0] != 5:
-            raise SocksError("engine sent a malformed SOCKS5 reply")
-        if head[1] != 0:
-            raise SocksError(REPLIES.get(head[1], f"SOCKS5 error {head[1]}"))
-        if head[3] == 1:
-            await asyncio.wait_for(reader.readexactly(4), timeout)
-        elif head[3] == 4:
-            await asyncio.wait_for(reader.readexactly(16), timeout)
-        elif head[3] == 3:
-            length = (await asyncio.wait_for(reader.readexactly(1), timeout))[0]
-            await asyncio.wait_for(reader.readexactly(length), timeout)
-        else:
-            raise SocksError(f"engine replied with address type {head[3]}")
-        await asyncio.wait_for(reader.readexactly(2), timeout)
-        return reader, writer
+        async with asyncio.timeout(timeout):
+            try:
+                reader, writer = await asyncio.open_connection(proxy_host, socks_port)
+            except OSError as exc:
+                raise SocksError(f"engine port {socks_port} is unreachable: {exc}") from None
+            writer.write(b"\x05\x01\x00")
+            await writer.drain()
+            greeting = await reader.readexactly(2)
+            if greeting != b"\x05\x00":
+                raise SocksError("engine refused the SOCKS5 greeting")
+            writer.write(b"\x05\x01\x00" + _address(host) + struct.pack("!H", port))
+            await writer.drain()
+            head = await reader.readexactly(4)
+            if head[0] != 5:
+                raise SocksError("engine sent a malformed SOCKS5 reply")
+            if head[1] != 0:
+                raise SocksError(REPLIES.get(head[1], f"SOCKS5 error {head[1]}"))
+            if head[3] == 1:
+                await reader.readexactly(4)
+            elif head[3] == 4:
+                await reader.readexactly(16)
+            elif head[3] == 3:
+                length = (await reader.readexactly(1))[0]
+                await reader.readexactly(length)
+            else:
+                raise SocksError(f"engine replied with address type {head[3]}")
+            await reader.readexactly(2)
+            return reader, writer
+    except asyncio.TimeoutError:
+        if writer is not None:
+            writer.close()
+        raise SocksError(f"engine port {socks_port} timed out after {timeout}s") from None
     except BaseException:
-        writer.close()
+        if writer is not None:
+            writer.close()
         raise
 
 
@@ -153,65 +166,87 @@ async def _read_chunked(reader, *, cap, timeout):
             break
         if size == 0:
             break
-        piece = await asyncio.wait_for(reader.readexactly(size), timeout)
+        remaining = cap - total
+        wanted = min(size, remaining)
+        piece = await asyncio.wait_for(reader.readexactly(wanted), timeout)
         chunks.append(piece)
         total += len(piece)
+        if wanted < size:
+            break
         await asyncio.wait_for(reader.readexactly(2), timeout)
     return b"".join(chunks)
 
 
 async def _exchange(reader, writer, *, host, port, path, tls, timeout, cap, via_connect=False):
     started = time.monotonic()
-    if tls:
-        context = ssl.create_default_context()
-        try:
-            await asyncio.wait_for(
-                writer.start_tls(context, server_hostname=host, ssl_handshake_timeout=timeout),
-                timeout,
-            )
-        except (OSError, ssl.SSLError, asyncio.TimeoutError) as exc:
-            raise ProbeError(f"TLS to {host} failed: {exc}") from None
-    request = (
-        f"GET {path} HTTP/1.1\r\n"
-        f"Host: {host}\r\n"
-        f"User-Agent: {USER_AGENT}\r\n"
-        "Accept: */*\r\n"
-        "Connection: close\r\n"
-        f"X-Relay: {VERSION}\r\n"
-        "\r\n"
-    )
-    writer.write(request.encode("latin-1"))
-    await writer.drain()
     try:
-        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
-    except asyncio.IncompleteReadError:
-        raise ProbeError(f"{host} closed before sending a response") from None
-    except asyncio.LimitOverrunError:
-        raise ProbeError(f"{host} sent an oversized response header") from None
-    if len(head) > MAX_HEADER:
-        raise ProbeError(f"{host} sent an oversized response header")
-    status_line, _, header_blob = head.partition(b"\r\n")
-    pieces = status_line.split()
-    if len(pieces) < 2 or not pieces[1].isdigit():
-        raise ProbeError(f"{host} sent a malformed status line")
-    status = int(pieces[1])
-    headers = {}
-    for line in header_blob.split(b"\r\n"):
-        if not line:
-            continue
-        name, _, value = line.partition(b":")
-        headers[name.strip().lower().decode("latin-1", "replace")] = value.strip().decode(
-            "latin-1", "replace"
+        async with asyncio.timeout(timeout):
+            if tls:
+                context = _default_ssl_context()
+                try:
+                    await writer.start_tls(
+                        context, server_hostname=host, ssl_handshake_timeout=timeout
+                    )
+                except (OSError, ssl.SSLError, asyncio.TimeoutError) as exc:
+                    raise ProbeError(f"TLS to {host} failed: {exc}") from None
+            request = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"User-Agent: {USER_AGENT}\r\n"
+                "Accept: */*\r\n"
+                "Connection: close\r\n"
+                f"X-Relay: {VERSION}\r\n"
+                "\r\n"
+            )
+            writer.write(request.encode("latin-1"))
+            await writer.drain()
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+            except asyncio.IncompleteReadError:
+                raise ProbeError(f"{host} closed before sending a response") from None
+            except asyncio.LimitOverrunError:
+                raise ProbeError(f"{host} sent an oversized response header") from None
+            if len(head) > MAX_HEADER:
+                raise ProbeError(f"{host} sent an oversized response header")
+            status_line, _, header_blob = head.partition(b"\r\n")
+            pieces = status_line.split()
+            if len(pieces) < 2 or not pieces[1].isdigit():
+                raise ProbeError(f"{host} sent a malformed status line")
+            status = int(pieces[1])
+            headers = {}
+            for line in header_blob.split(b"\r\n"):
+                if not line:
+                    continue
+                name, _, value = line.partition(b":")
+                headers[name.strip().lower().decode("latin-1", "replace")] = value.strip().decode(
+                    "latin-1", "replace"
+                )
+            body = b"" if status in (204, 304) else await _read_body(
+                reader, headers, cap=cap, timeout=timeout
+            )
+            return Response(
+                status=status,
+                headers=headers,
+                body=body,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+    except asyncio.TimeoutError:
+        raise ProbeError(f"{host} timed out after {timeout}s") from None
+
+
+async def fetch_direct(url, *, timeout=6.0, cap=4096):
+    """Direct (non-proxied) HTTP GET used as a droplet-network canary."""
+    host, port, path, tls = split_url(url)
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+    except (OSError, asyncio.TimeoutError) as exc:
+        raise ProbeError(f"direct canary to {host} failed: {exc}") from None
+    try:
+        return await _exchange(
+            reader, writer, host=host, port=port, path=path, tls=tls, timeout=timeout, cap=cap
         )
-    body = b"" if status in (204, 304) else await _read_body(
-        reader, headers, cap=cap, timeout=timeout
-    )
-    return Response(
-        status=status,
-        headers=headers,
-        body=body,
-        elapsed_ms=int((time.monotonic() - started) * 1000),
-    )
+    finally:
+        writer.close()
 
 
 async def fetch_via_socks(socks_port, url, *, timeout=10.0, cap=65536):
@@ -225,12 +260,14 @@ async def fetch_via_socks(socks_port, url, *, timeout=10.0, cap=65536):
         writer.close()
 
 
-async def fetch_via_proxy(proxy_port, url, *, user="", password="", timeout=12.0, cap=65536):
-    """HTTP GET through an authenticated CONNECT proxy on loopback."""
+async def fetch_via_proxy(
+    proxy_port, url, *, user="", password="", timeout=12.0, cap=65536, proxy_host="127.0.0.1"
+):
+    """HTTP GET through an authenticated CONNECT proxy."""
     host, port, path, tls = split_url(url)
     try:
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", proxy_port), timeout
+            asyncio.open_connection(proxy_host, proxy_port), timeout
         )
     except (OSError, asyncio.TimeoutError) as exc:
         raise ProxyError(f"proxy port {proxy_port} is unreachable: {exc}") from None

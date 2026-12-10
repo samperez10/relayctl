@@ -8,26 +8,41 @@ StartLimitBurst=0
 
 [Service]
 Type=simple
+User=relayd
+Group=relayd
+RuntimeDirectory=relayd
+RuntimeDirectoryMode=0750
 # The leading '-' keeps a missing file from being fatal: every setting has a
 # default, and the daemon writes the file itself on first run.
 EnvironmentFile=-/etc/relayd/relayd.env
-WorkingDirectory=/opt/relayd
-Environment=PYTHONPATH=/opt/relayd/src
-ExecStart=/usr/bin/python3 -m relayd run --root /etc/relayd --socket /run/relayd.sock
+WorkingDirectory=/opt/relayd/current
+Environment=PYTHONPATH=/opt/relayd/current/src
+Environment=PYTHONUNBUFFERED=1
+Environment=GOMEMLIMIT=256MiB
+ExecStart=/usr/bin/python3 -m relayd run --root /etc/relayd --socket /run/relayd/relayd.sock
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
+TimeoutStopSec=15
+OOMScoreAdjust=-200
 # Exit 78 means "the configuration is wrong": retrying cannot fix it.
 RestartPreventExitStatus=78
 LimitNOFILE=65535
+# Soft memory pressure threshold for a 512 MB droplet so the kernel reclaims
+# buffers smoothly before triggering the OOM killer.
+MemoryHigh=400M
 
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
-# /run is read-only under ProtectSystem=strict, and the control socket lives
-# there. Without this line the daemon dies at startup with EROFS.
-ReadWritePaths=/etc/relayd /run
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# /run and /etc are read-only under ProtectSystem=strict; whitelist only what
+# the daemon owns.
+ReadWritePaths=/etc/relayd /run/relayd
 
 [Install]
 WantedBy=multi-user.target

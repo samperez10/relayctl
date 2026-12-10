@@ -22,19 +22,19 @@ impl Client {
         if let Ok(configured) = std::env::var("RELAYD_SOCKET") {
             return PathBuf::from(configured);
         }
-        let system = PathBuf::from("/run/relayd.sock");
-        if system.exists() {
-            return system;
+        let preferred = PathBuf::from("/run/relayd/relayd.sock");
+        if preferred.exists() {
+            return preferred;
+        }
+        let legacy = PathBuf::from("/run/relayd.sock");
+        if legacy.exists() {
+            return legacy;
         }
         // A dev run on a laptop or phone keeps its socket under the home dir.
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home).join(".relayd").join("relayd.sock");
         }
-        system
-    }
-
-    pub fn call(&self, op: &str, args: Value) -> Result<Value, String> {
-        self.call_within(op, args, Duration::from_secs(60))
+        preferred
     }
 
     pub fn call_within(&self, op: &str, args: Value, timeout: Duration) -> Result<Value, String> {
@@ -119,7 +119,9 @@ mod tests {
     #[test]
     fn a_missing_socket_is_explained_not_a_panic() {
         let client = Client::new("/nonexistent/relayd.sock");
-        let error = client.call("status", json!({})).unwrap_err();
+        let error = client
+            .call_within("status", json!({}), Duration::from_secs(2))
+            .unwrap_err();
         assert!(error.contains("daemon is not running"), "{error}");
     }
 

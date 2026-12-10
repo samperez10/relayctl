@@ -29,13 +29,14 @@ def _rewrite(path, key, version):
 
 
 def set_version(root, version):
-    """Write ``version`` to all three files. Returns the paths it touched."""
+    """Write ``version`` to all four files. Returns the paths it touched."""
     if not SEMVER.match(version):
         raise SystemExit(f"{version!r} is not X.Y.Z")
     root = Path(root)
     touched = [
         _rewrite(root / "src" / "relayd" / "__init__.py", "VERSION", version),
         _rewrite(root / "tui" / "Cargo.toml", "version", version),
+        _rewrite(root / "front" / "Cargo.toml", "version", version),
     ]
     pinned = root / "deploy" / "tui.version"
     pinned.parent.mkdir(parents=True, exist_ok=True)

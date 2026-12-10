@@ -36,7 +36,13 @@ class UnitFileTests(unittest.TestCase):
         command = self.unit["ExecStart"]
         self.assertIn("-m relayd run", command)
         self.assertIn("--root /etc/relayd", command)
-        self.assertIn("--socket /run/relayd.sock", command)
+        self.assertIn("--socket /run/relayd/relayd.sock", command)
+
+    def test_runs_as_unprivileged_service_user(self):
+        self.assertEqual(self.unit["User"], "relayd")
+        self.assertEqual(self.unit["Group"], "relayd")
+        self.assertEqual(self.unit["RuntimeDirectory"], "relayd")
+        self.assertEqual(self.unit["RuntimeDirectoryMode"], "0750")
 
     def test_restarts_are_unlimited(self):
         self.assertEqual(self.unit["Restart"], "always")
@@ -87,8 +93,15 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("systemctl daemon-reload", self.text)
 
     def test_it_waits_for_the_same_socket_the_unit_uses(self):
-        self.assertIn("SOCKET=/run/relayd.sock", self.text)
-        self.assertIn("/run/relayd.sock", UNIT.read_text())
+        self.assertIn("SOCKET=/run/relayd/relayd.sock", self.text)
+        self.assertIn("/run/relayd/relayd.sock", UNIT.read_text())
+
+    def test_pins_singbox_enables_bbr_and_supports_atomic_upgrade(self):
+        self.assertIn("SINGBOX_VERSION=", self.text)
+        self.assertIn("--upgrade", self.text)
+        self.assertIn("/etc/sysctl.d/99-relayd-net.conf", self.text)
+        self.assertIn("tcp_congestion_control=bbr", self.text)
+        self.assertIn("relayd-front", self.text)
 
     def test_it_freezes_the_legacy_forwarder_out_of_the_way(self):
         self.assertIn("--keep-legacy", self.text)
@@ -155,14 +168,15 @@ class VersionTests(unittest.TestCase):
         import re
         from relayd import VERSION
 
-        cargo = (ROOT / "tui" / "Cargo.toml").read_text()
-        match = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.MULTILINE)
-        self.assertIsNotNone(match, "Cargo.toml has no package version")
-        self.assertEqual(match.group(1), VERSION)
+        for crate in ("tui", "front"):
+            cargo = (ROOT / crate / "Cargo.toml").read_text()
+            match = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.MULTILINE)
+            self.assertIsNotNone(match, f"{crate}/Cargo.toml has no package version")
+            self.assertEqual(match.group(1), VERSION)
         pinned = (ROOT / "deploy" / "tui.version").read_text().strip()
         self.assertEqual(pinned, VERSION, "deploy/tui.version drifted")
 
-    def test_set_version_writes_all_three(self):
+    def test_set_version_writes_all_files(self):
         import importlib.util
         from tempfile import TemporaryDirectory
 
@@ -175,15 +189,20 @@ class VersionTests(unittest.TestCase):
             root = Path(folder)
             (root / "src" / "relayd").mkdir(parents=True)
             (root / "tui").mkdir()
+            (root / "front").mkdir()
             (root / "src" / "relayd" / "__init__.py").write_text(
                 'VERSION = "0.1.0"\nAUTHOR = "xnote12"\n'
             )
             (root / "tui" / "Cargo.toml").write_text(
                 '[package]\nname = "relayd-tui"\nversion = "0.1.0"\n'
             )
+            (root / "front" / "Cargo.toml").write_text(
+                '[package]\nname = "relayd-front"\nversion = "0.1.0"\n'
+            )
             module.set_version(root, "9.9.9")
             self.assertIn('VERSION = "9.9.9"', (root / "src" / "relayd" / "__init__.py").read_text())
             self.assertIn('version = "9.9.9"', (root / "tui" / "Cargo.toml").read_text())
+            self.assertIn('version = "9.9.9"', (root / "front" / "Cargo.toml").read_text())
             self.assertEqual((root / "deploy" / "tui.version").read_text().strip(), "9.9.9")
 
     def test_set_version_refuses_a_non_semver(self):

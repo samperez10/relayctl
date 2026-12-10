@@ -26,6 +26,7 @@ OPS = {
     "node.enable": "node_enable",
     "node.disable": "node_enable",
     "node.probe": "node_probe",
+    "node.prune": "node_prune",
     "slot.add": "slot_add",
     "slot.rm": "slot_remove",
     "slot.swap": "slot_swap",
@@ -46,6 +47,7 @@ OPS = {
 
 DEFAULT_TIMEOUT = 60.0
 LONG_TIMEOUT = 900.0
+REQUEST_READ_TIMEOUT = 15.0
 REQUEST_LIMIT = 16 * 1024 * 1024
 
 
@@ -63,9 +65,12 @@ def default_socket():
     configured = os.environ.get("RELAYD_SOCKET")
     if configured:
         return Path(configured)
-    system = Path("/run/relayd.sock")
-    if _writable(system.parent):
-        return system
+    preferred = Path("/run/relayd/relayd.sock")
+    if preferred.exists() or _writable(preferred.parent):
+        return preferred
+    legacy = Path("/run/relayd.sock")
+    if legacy.exists() or _writable(legacy.parent):
+        return legacy
     return Path.home() / ".relayd" / "relayd.sock"
 
 
@@ -81,6 +86,7 @@ class ControlServer:
         self.path = Path(path)
         self.service = service
         self.server = None
+        self._tasks = set()
 
     async def start(self):
         try:
@@ -111,13 +117,21 @@ class ControlServer:
         server.close()
         with contextlib.suppress(Exception):
             await server.wait_closed()
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         with contextlib.suppress(OSError):
             os.unlink(self.path)
 
     async def _handle(self, reader, writer):
+        task = asyncio.current_task()
+        if task is not None:
+            self._tasks.add(task)
         payload = None
         try:
-            line = await asyncio.wait_for(reader.readline(), LONG_TIMEOUT)
+            line = await asyncio.wait_for(reader.readline(), REQUEST_READ_TIMEOUT)
             if not line:
                 return
             request = json.loads(line)
@@ -154,6 +168,8 @@ class ControlServer:
                 "code": "internal",
             }
         finally:
+            if task is not None:
+                self._tasks.discard(task)
             if payload is not None:
                 with contextlib.suppress(Exception):
                     writer.write(json.dumps(payload, default=str).encode() + b"\n")

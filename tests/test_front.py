@@ -290,6 +290,111 @@ class FrontTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.front.authenticated())
         self.assertFalse(self.front.authenticated("127.0.0.1", anonymous))
 
+    async def test_expiring_grace_secret_stops_working_after_deadline(self):
+        cred = Credential("relayd", ["new"], expiring=[("old", 100.0)])
+        head_old = self.connect_head(token=basic("relayd", "old"))
+        head_new = self.connect_head(token=basic("relayd", "new"))
+        self.assertTrue(cred.accepts(head_old, now=50.0))
+        self.assertFalse(cred.accepts(head_old, now=101.0))
+        self.assertTrue(cred.accepts(head_new, now=101.0))
+
+    async def test_plain_http_strips_proxy_authorization_header(self):
+        captured = []
+
+        async def echo_handler(reader, writer):
+            data = await asyncio.wait_for(reader.read(4096), 3)
+            captured.append(data)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await writer.drain()
+            writer.close()
+
+        origin = await asyncio.start_server(echo_handler, "127.0.0.1", 0)
+        origin_port = origin.sockets[0].getsockname()[1]
+        socks = await fakes.FakeSocks(origin_port).start()
+        port = free_port()
+        await self.front.bind("127.0.0.1", port, socks.port, self.credential)
+        try:
+            head = (
+                "GET http://example.com/secret HTTP/1.1\r\n"
+                "Host: example.com\r\n"
+                f"Proxy-Authorization: Basic {self.auth}\r\n"
+                "Proxy-Connection: keep-alive\r\n\r\n"
+            ).encode()
+            reader, writer = await self._open(head, port=port)
+            await asyncio.wait_for(reader.read(), 5)
+            writer.close()
+        finally:
+            await socks.stop()
+            origin.close()
+            await origin.wait_closed()
+        self.assertEqual(len(captured), 1)
+        self.assertNotIn(b"Proxy-Authorization", captured[0])
+        self.assertNotIn(b"Proxy-Connection", captured[0])
+
+    async def test_per_slot_cap_holds_for_active_tunnel_duration(self):
+        port = free_port()
+        self.front.limits.per_slot_cap = 1
+        await self.front.bind("127.0.0.1", port, self.socks.port, self.credential)
+        r1, w1 = await self._open(self.connect_head(), port=port)
+        self.assertIn(b"200", await asyncio.wait_for(r1.readline(), 3))
+        await asyncio.wait_for(r1.readuntil(b"\r\n\r\n"), 3)
+        # Second tunnel must block on the slot gate until the first closes.
+        r2, w2 = await self._open(self.connect_head(), port=port)
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(r2.readline(), 0.2)
+        w1.close()
+        self.assertIn(b"200", await asyncio.wait_for(r2.readline(), 3))
+        w2.close()
+
+    async def test_ipv6_connect_strips_brackets(self):
+        reader, writer = await self._open(
+            self.connect_head(host="[2606:4700:4700::1111]", port=443)
+        )
+        line = await asyncio.wait_for(reader.readline(), 3)
+        self.assertIn(b"200", line)
+        writer.close()
+        self.assertEqual(self.socks.requests, [("2606:4700:4700::1111", 443)])
+
+    async def test_half_close_finishes_draining_reverse_direction(self):
+        async def delayed_origin(reader, writer):
+            await reader.read(1024)
+            await asyncio.sleep(0.1)
+            writer.write(b"full-response-after-client-fin")
+            await writer.drain()
+            writer.close()
+
+        origin = await asyncio.start_server(delayed_origin, "127.0.0.1", 0)
+        origin_port = origin.sockets[0].getsockname()[1]
+        socks = await fakes.FakeSocks(origin_port).start()
+        port = free_port()
+        await self.front.bind("127.0.0.1", port, socks.port, self.credential)
+        try:
+            reader, writer = await self._open(self.connect_head(), port=port)
+            await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+            writer.write(b"ping")
+            await writer.drain()
+            writer.write_eof()
+            body = await asyncio.wait_for(reader.read(), 3)
+            self.assertEqual(body, b"full-response-after-client-fin")
+            writer.close()
+        finally:
+            await socks.stop()
+            origin.close()
+            await origin.wait_closed()
+
+    async def test_saturated_slot_returns_503_after_dial_timeout(self):
+        port = free_port()
+        self.front.limits.per_slot_cap = 1
+        self.front.limits.dial = 0.5
+        await self.front.bind("127.0.0.1", port, self.socks.port, self.credential)
+        r1, w1 = await self._open(self.connect_head(), port=port)
+        await asyncio.wait_for(r1.readuntil(b"\r\n\r\n"), 3)
+        r2, w2 = await self._open(self.connect_head(), port=port)
+        line = await asyncio.wait_for(r2.readline(), 2)
+        self.assertIn(b"503", line)
+        w1.close()
+        w2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

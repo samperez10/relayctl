@@ -1,0 +1,21 @@
+[package]
+name = "relayd-front"
+version = "0.3.0"
+edition = "2021"
+description = "Low-memory async TCP/HTTP CONNECT data plane for relayd"
+license = "MIT"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.5"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "signal", "macros"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -4,6 +4,7 @@
 
 use crate::app::{App, Overlay, Screen};
 use crate::client::Client;
+use crate::input::InputField;
 use crate::model::*;
 use crate::theme::Theme;
 use ratatui::backend::TestBackend;
@@ -90,7 +91,7 @@ pub fn cases() -> Vec<Case> {
             name: "palette-100",
             screen: Screen::Ports,
             overlay: Overlay::Palette {
-                query: "rot".into(),
+                query: InputField::new("rot"),
                 index: 0,
             },
             ascii: false,
@@ -128,28 +129,24 @@ pub fn fixture(case: &Case) -> App {
     app.overlay = case.overlay.clone();
     app.status = Status {
         version: "0.2.0".into(),
-        pid: Some(41200),
         uptime_s: 8_940,
         root: "/etc/relayd".into(),
         nodes: 112,
         slots: 25,
         engine: Engine {
             running: true,
-            binary: "/usr/local/bin/sing-box".into(),
-            api_port: 19190,
             outbounds: 109,
-            pid: Some(41207),
+            rss_mb: Some(36.4),
+            open_fds: Some(138),
         },
         front: Front {
-            bind_ip: "0.0.0.0".into(),
-            ports: (4001..=4025).collect(),
             tunnels: 3,
-            authenticated: true,
+            username: "relayd".into(),
+            rejected: 2,
         },
-        public_host: "159.223.150.182".into(),
         username: "relayd".into(),
         rejected: 2,
-        recent_swaps: Vec::new(),
+        memory_mb: Some(54.2),
     };
     app.ports = vec![
         port(
@@ -160,7 +157,6 @@ pub fn fixture(case: &Case) -> App {
             268.0,
             true,
             1,
-            true,
         ),
         port(
             4002,
@@ -170,7 +166,6 @@ pub fn fixture(case: &Case) -> App {
             305.0,
             true,
             0,
-            true,
         ),
         port(
             4013,
@@ -180,7 +175,6 @@ pub fn fixture(case: &Case) -> App {
             196.0,
             true,
             2,
-            true,
         ),
         port(
             4025,
@@ -190,7 +184,6 @@ pub fn fixture(case: &Case) -> App {
             318.0,
             true,
             0,
-            false,
         ),
     ];
     app.nodes = vec![
@@ -258,7 +251,6 @@ pub fn fixture(case: &Case) -> App {
                 node: "vl-139-99-202-40".into(),
                 host: "speed.cloudflare.com".into(),
                 destination: "104.16.0.1:443".into(),
-                source: "35.94.50.168".into(),
                 upload: 1740,
                 download: 1_990_000,
             },
@@ -267,7 +259,6 @@ pub fn fixture(case: &Case) -> App {
                 node: "ss-ashburn-ii".into(),
                 host: "api.example.com".into(),
                 destination: "93.184.216.34:443".into(),
-                source: "35.94.50.168".into(),
                 upload: 8_100,
                 download: 123_000,
             },
@@ -310,7 +301,6 @@ pub fn fixture(case: &Case) -> App {
     app
 }
 
-#[allow(clippy::too_many_arguments)]
 fn port(
     port: u16,
     node: &str,
@@ -319,12 +309,10 @@ fn port(
     latency: f64,
     healthy: bool,
     tunnels: u64,
-    configured: bool,
 ) -> PortRow {
     PortRow {
         port,
         node: node.into(),
-        label: node.into(),
         tier: tier.into(),
         scheme: if tier == "ss" { "ss" } else { "vless" }.into(),
         exit_ip: exit.into(),
@@ -339,10 +327,7 @@ fn port(
             "vl-37-27-219-241".into(),
         ],
         tunnels,
-        configured,
         socks_port: 4100 + (port - 4000),
-        bind_ip: "0.0.0.0".into(),
-        server: exit.into(),
         failures: 0,
         pinned: false,
     }
@@ -360,11 +345,8 @@ fn node(id: &str, tier: &str, server: &str, latency: f64, score: f64, state: &st
         assigned: state == "in use",
         in_engine: state != "idle",
         latency_ms: Some(latency),
-        exit_ip: server.into(),
-        failures: 0,
         quarantined: state == "quarantined",
         score,
-        chain_ok: Some(true),
     }
 }
 

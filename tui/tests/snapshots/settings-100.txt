@@ -1,16 +1,14 @@
- relayd 0.2.0 by xnote12 · 25 ports · 112 nodes · engine up · 3 tunnels · 2 refused · user relayd
-
- relayd › settings                                                                          tunables
-▸ probe_interval        60
-  chain_interval        600
-  auth_grace            900
-  failures              2
-  auto_swap             true
-  public_host           159.223.150.182
-  bind_ip               0.0.0.0
-
-  ⏎ edit   1-9 screens  ? help  ctrl-p palette  q quit
-
+ relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m
+ 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  SETTING             VALUE                 DESCRIPTION
+▸ probe_interval      60                    seconds between background liveness rounds
+  chain_interval      600                   seconds between full public-path checks
+  auth_grace          900                   seconds an old secret stays valid after rotation
+  failures            2                     consecutive probe failures before quarantine
+  auto_swap           true                  auto-promote quarantined slots (space/enter toggles)
+  public_host         159.223.150.182       public IP/host used in exported proxy lines
+  bind_ip             0.0.0.0               public listener bind address [restart required]
 
 
 
@@ -20,3 +18,5 @@
 
 
 
+
+  ⏎ edit/toggle  R refresh   ? help  ctrl-p palette  q quit

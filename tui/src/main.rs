@@ -3,10 +3,12 @@
 mod app;
 mod client;
 mod format;
+mod input;
 mod model;
 mod screens;
 mod snapshot;
 mod theme;
+mod worker;
 
 use app::App;
 use crossterm::event::{self, Event, KeyEventKind};
@@ -16,7 +18,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,6 +39,48 @@ relayd-tui — a full-screen menu for relayd
 Every action is also available as `relayctl <verb>`, which is what scripts and
 systemd should use.
 ";
+
+struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+}
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        if let Err(error) = execute!(stdout, EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(error);
+        }
+        let backend = CrosstermBackend::new(stdout);
+        match Terminal::new(backend) {
+            Ok(terminal) => Ok(TerminalGuard { terminal }),
+            Err(error) => {
+                let _ = disable_raw_mode();
+                let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+    }
+}
+
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), crossterm::cursor::Show);
+        previous(info);
+    }));
+}
 
 fn main() {
     let mut socket: Option<PathBuf> = None;
@@ -97,38 +141,47 @@ fn main() {
 }
 
 fn run(theme: Theme, socket: Option<PathBuf>) -> io::Result<()> {
+    install_panic_hook();
     let path = socket.unwrap_or_else(client::Client::default_path);
     let client = Arc::new(client::Client::new(path));
     let mut app = App::new(client, theme);
     app.refresh();
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let mut guard = TerminalGuard::enter()?;
 
-    let outcome = loop {
-        if let Err(error) = terminal.draw(|frame| screens::draw(frame, &mut app)) {
-            break Err(error);
+    loop {
+        if let Some(payload) = app.take_clipboard() {
+            let encoded = format::base64_encode(payload.as_bytes());
+            let _ = write!(guard.terminal.backend_mut(), "\x1b]52;c;{encoded}\x07");
+            let _ = guard.terminal.backend_mut().flush();
         }
-        match event::poll(Duration::from_millis(80)) {
-            Ok(true) => match event::read() {
-                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => app.on_key(key),
-                Ok(_) => {}
-                Err(error) => break Err(error),
-            },
-            Ok(false) => {}
-            Err(error) => break Err(error),
+        if app.dirty {
+            guard
+                .terminal
+                .draw(|frame| screens::draw(frame, &mut app))?;
+            app.dirty = false;
+        }
+        let poll_timeout = if app.is_animating() {
+            Duration::from_millis(80)
+        } else {
+            Duration::from_millis(250)
+        };
+        if event::poll(poll_timeout)? {
+            match event::read()? {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    app.on_key(key);
+                }
+                Event::Resize(_, _) => {
+                    app.dirty = true;
+                }
+                _ => {}
+            }
         }
         app.tick();
         if app.quit {
-            break Ok(());
+            return Ok(());
         }
-    };
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    outcome
+    }
 }

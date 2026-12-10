@@ -46,6 +46,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tui
+
       - name: formatting
         run: cargo fmt --check
 
@@ -53,4 +57,29 @@ jobs:
         run: cargo clippy --locked -- -D warnings
 
       - name: unit tests and golden frames
+        run: cargo test --locked
+
+  front:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: front
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: front
+
+      - name: formatting
+        run: cargo fmt --check
+
+      - name: lints
+        run: cargo clippy --locked -- -D warnings
+
+      - name: unit tests
         run: cargo test --locked

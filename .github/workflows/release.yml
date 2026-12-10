@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 jobs:
-  tui:
+  release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,16 +17,28 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tui
+            front
+
       - name: musl toolchain
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl-tools
 
-      - name: build
-        working-directory: tui
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: test Rust crates
+        run: |
+          cargo test --manifest-path tui/Cargo.toml --locked
+          cargo test --manifest-path front/Cargo.toml --locked
 
-      - name: name, verify the tag, checksum
+      - name: build static musl binaries
+        run: |
+          cargo build --manifest-path tui/Cargo.toml --release --locked --target x86_64-unknown-linux-musl
+          cargo build --manifest-path front/Cargo.toml --release --locked --target x86_64-unknown-linux-musl
+
+      - name: verify tag, assemble bundle, checksums
         run: |
           set -euo pipefail
           version="$(cat deploy/tui.version)"
@@ -34,14 +46,35 @@ jobs:
             echo "tag ${GITHUB_REF_NAME} does not match deploy/tui.version v$version" >&2
             exit 1
           fi
+
           install -m 0755 \
             tui/target/x86_64-unknown-linux-musl/release/relayd-tui \
             relayd-tui-x86_64-unknown-linux-musl
+          install -m 0755 \
+            front/target/x86_64-unknown-linux-musl/release/relayd-front \
+            relayd-front-x86_64-unknown-linux-musl
           sha256sum relayd-tui-x86_64-unknown-linux-musl > tui.sha256
-          cat tui.sha256
+
+          stage="$(mktemp -d)"
+          mkdir -p "$stage/relayd/bin"
+          cp -a src scripts deploy install.sh "$stage/relayd/"
+          find "$stage/relayd" -name '__pycache__' -type d -exec rm -rf {} +
+          install -m 0755 relayd-tui-x86_64-unknown-linux-musl "$stage/relayd/bin/relayd-tui"
+          install -m 0755 relayd-front-x86_64-unknown-linux-musl "$stage/relayd/bin/relayd-front"
+          (
+            cd "$stage/relayd"
+            sha256sum bin/relayd-tui bin/relayd-front > SHA256SUMS
+          )
+          bundle="relayd-v${version}-linux-amd64.tar.gz"
+          tar czf "$bundle" -C "$stage" relayd
+          sha256sum "$bundle" relayd-tui-x86_64-unknown-linux-musl relayd-front-x86_64-unknown-linux-musl > SHA256SUMS
+          cat SHA256SUMS
 
       - uses: softprops/action-gh-release@v2
         with:
           files: |
+            relayd-v*-linux-amd64.tar.gz
             relayd-tui-x86_64-unknown-linux-musl
+            relayd-front-x86_64-unknown-linux-musl
             tui.sha256
+            SHA256SUMS

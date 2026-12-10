@@ -1,13 +1,10 @@
- relayd 0.2.0 by xnote12 · 25 ports · 112 nodes · engine up · 3 tunnels · 2 refused · user relayd
-
- relayd › live                                                       tunnels that are open right now
-  ↓ 2.0M   ↑ 12.0K
-  PORT   NODE                         DESTINATION                                 DOWN      UP
-  ──────────────────────────────────────────────────────────────────────────────────────────────────
-▸ 4013   vl-139-99-202-40             speed.cloudflare.com                        1.9M      1.7K
-  4002   ss-ashburn-ii                api.example.com                             120.1K    7.9K
-
-  space pause  R refresh   1-9 screens  ? help  ctrl-p palette  q quit
+ relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m
+ 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ↓ 2.0M   ↑ 12.0K · sort: down · 109 outbounds · engine 36M (138 fds)
+  PORT   NODE                         DESTINATION                                   DOWN▼        UP
+▸ 4013   vl-139-99-202-40             speed.cloudflare.com                           1.9M      1.7K
+  4002   ss-ashburn-ii                api.example.com                              120.1K      7.9K
 
 
 
@@ -20,3 +17,6 @@
 
 
 
+
+
+  space pause  s sort  R refresh   ? help  ctrl-p palette  q quit

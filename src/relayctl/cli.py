@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
+import tarfile
+import tempfile
 
 from relayd import AUTHOR, VERSION
-from relayd.control import DEFAULT_TIMEOUT, LONG_TIMEOUT, ControlClient, default_socket
+from relayd.control import DEFAULT_TIMEOUT, LONG_TIMEOUT, ControlClient, default_root, default_socket
 from relayd.errors import ControlError, RelayError
 from relayd.files import write_atomic
+
+BACKUP_FILES = ("state.json", "nodes.json", "credentials.json")
 
 
 def client(args):
@@ -79,15 +84,27 @@ def cmd_status(args):
     print(f"  root      {data['root']}")
     print(f"  engine    {'running' if engine['running'] else 'stopped'} "
           f"({engine['outbounds']} outbounds, api :{engine['api_port']})")
+    rejected = data.get("rejected") or front.get("rejected") or 0
+    username = data.get("username") or front.get("username") or ""
     print(
         f"  front     {len(front['ports'])} listeners on {front['bind_ip']}, "
         f"{front['tunnels']} tunnels, secrets "
         f"{'per port' if front['authenticated'] else 'MISSING'}"
-        + (f", {data['rejected']} refused" if data.get("rejected") else "")
+        + (f", {rejected} refused" if rejected else "")
     )
     print(f"  inventory {data['nodes']} nodes, {data['slots']} slots")
-    if data.get("username"):
-        print(f"  user      {data['username']}")
+    if data.get("memory_mb") is not None:
+        eng_rss = engine.get("rss_mb")
+        fds = engine.get("open_fds")
+        extra = ""
+        if eng_rss is not None:
+            extra = f" (engine {eng_rss:.1f} MB"
+            if fds is not None:
+                extra += f", {fds} fds"
+            extra += ")"
+        print(f"  memory    {data['memory_mb']:.1f} MB total{extra}")
+    if username:
+        print(f"  user      {username}")
     if data.get("public_host"):
         print(f"  public    {data['public_host']}")
     if data.get("recent_swaps"):
@@ -201,6 +218,17 @@ def cmd_node_probe(args):
     return 0
 
 
+def cmd_node_prune(args):
+    result = client(args).call(
+        "node.prune",
+        disabled_only=not args.all,
+        older_than=args.older_than,
+        timeout=LONG_TIMEOUT,
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def cmd_slot_add(args):
     row = client(args).call(
         "slot.add", port=args.port, node_id=args.node, pinned=args.pinned
@@ -222,6 +250,18 @@ def cmd_slot_swap(args):
     return 0
 
 
+def cmd_slot_pin(args):
+    result = client(args).call("slot.pin", port=args.port, pinned=not args.unpin)
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def cmd_engine_restart(args):
+    result = client(args).call("engine.restart", timeout=LONG_TIMEOUT)
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def cmd_test(args):
     if args.chain:
         result = client(args).call(
@@ -234,7 +274,7 @@ def cmd_test(args):
             state = "ok" if item["ok"] else "FAIL"
             detail = item.get("error") or f"HTTP {item['status']} {item['ms']}ms"
             print(f"{port}  {state:5s} {detail}")
-        return 0
+        return 0 if all(item.get("ok") for item in result.values()) else 1
     result = client(args).call(
         "probe", include_chain=False, timeout=LONG_TIMEOUT
     )
@@ -390,6 +430,54 @@ def cmd_bootstrap(args):
     return 0
 
 
+def cmd_backup(args):
+    root = Path(args.root) if args.root else default_root()
+    present = [name for name in BACKUP_FILES if (root / name).is_file()]
+    if not present:
+        raise RelayError(f"no state files found in {root}")
+    out = Path(args.file)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".relayd-backup.", dir=out.parent)
+    os.close(fd)
+    try:
+        os.chmod(tmp, 0o600)
+        with tarfile.open(tmp, "w:gz") as archive:
+            for name in present:
+                archive.add(root / name, arcname=name)
+        os.replace(tmp, out)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    print(f"backed up {', '.join(present)} to {out} (mode 0600)")
+    return 0
+
+
+def cmd_restore(args):
+    archive_path = Path(args.file)
+    if not archive_path.is_file():
+        raise RelayError(f"backup archive not found: {archive_path}")
+    root = Path(args.root) if args.root else default_root()
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    restored = []
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for member in archive.getmembers():
+            if not member.isfile() or member.name not in BACKUP_FILES:
+                continue
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            text = handle.read().decode("utf-8")
+            # Validate JSON before replacing live files.
+            json.loads(text)
+            write_atomic(root / member.name, text, mode=0o600)
+            restored.append(member.name)
+    if not restored:
+        raise RelayError(f"{archive_path} contained none of {', '.join(BACKUP_FILES)}")
+    print(f"restored {', '.join(restored)} into {root}; run: systemctl restart relayd")
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # Parser
 # --------------------------------------------------------------------------- #
@@ -453,6 +541,11 @@ def build_parser():
     probe.add_argument("node", nargs="*")
     probe.set_defaults(handler=cmd_node_probe)
 
+    prune = node_sub.add_parser("prune", help="remove unused disabled nodes")
+    prune.add_argument("--all", action="store_true", help="include unassigned enabled nodes")
+    prune.add_argument("--older-than", type=float, default=None, help="minimum age in seconds")
+    prune.set_defaults(handler=cmd_node_prune)
+
     slot = sub.add_parser("slot", help="port assignments")
     slot_sub = slot.add_subparsers(dest="slot_command", required=True)
 
@@ -471,6 +564,16 @@ def build_parser():
     slot_swap.add_argument("node")
     slot_swap.add_argument("--force", action="store_true")
     slot_swap.set_defaults(handler=cmd_slot_swap)
+
+    slot_pin = slot_sub.add_parser("pin", help="pin or unpin a port against auto-swap")
+    slot_pin.add_argument("port", type=int)
+    slot_pin.add_argument("--unpin", action="store_true")
+    slot_pin.set_defaults(handler=cmd_slot_pin)
+
+    engine = sub.add_parser("engine", help="sing-box engine controls")
+    engine_sub = engine.add_subparsers(dest="engine_command", required=True)
+    engine_restart = engine_sub.add_parser("restart", help="re-apply config and restart sing-box")
+    engine_restart.set_defaults(handler=cmd_engine_restart)
 
     live = sub.add_parser("live", help="active tunnels, as the engine sees them")
     live.add_argument("--json", action="store_true")
@@ -529,6 +632,18 @@ def build_parser():
     boot.add_argument("--allow-from", nargs="*", default=None)
     boot.add_argument("--public-host", default=None)
     boot.set_defaults(handler=cmd_bootstrap)
+
+    backup = sub.add_parser("backup", help="archive state, nodes and credentials (0600)")
+    backup.add_argument("--root", default=None, help="state directory (default /etc/relayd)")
+    backup.add_argument(
+        "--file", default="relayd-backup.tar.gz", help="output archive path"
+    )
+    backup.set_defaults(handler=cmd_backup)
+
+    restore = sub.add_parser("restore", help="restore state, nodes and credentials from archive")
+    restore.add_argument("file", help="backup archive path")
+    restore.add_argument("--root", default=None, help="state directory (default /etc/relayd)")
+    restore.set_defaults(handler=cmd_restore)
 
     menu = sub.add_parser("menu", help="interactive menu")
     menu.set_defaults(handler=cmd_menu)

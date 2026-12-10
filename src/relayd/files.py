@@ -12,7 +12,7 @@ from pathlib import Path
 import tempfile
 
 
-def write_atomic(path, text, *, mode=0o600):
+def write_atomic(path, text, *, mode=0o600, sync=True):
     """Replace ``path`` with ``text``, privately and atomically."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -29,7 +29,8 @@ def write_atomic(path, text, *, mode=0o600):
                 pass
             stream.write(text)
             stream.flush()
-            os.fsync(stream.fileno())
+            if sync:
+                os.fsync(stream.fileno())
         os.replace(temporary, path)
     except BaseException:
         try:

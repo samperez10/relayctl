@@ -171,6 +171,15 @@ class TableTests(unittest.TestCase):
         slot = self.table.add(4013, self.premium[0].id)
         self.assertIs(slot, self.state.slots[0])
 
+    def test_failed_chain_penalizes_node_score(self):
+        self.stats.success(self.premium[0].fingerprint, latency_ms=200.0)
+        self.stats.success(self.premium[1].fingerprint, latency_ms=200.0)
+        self.stats.set(self.premium[0].fingerprint, chain_ok=False)
+        self.stats.set(self.premium[1].fingerprint, chain_ok=True)
+        self.assertGreater(
+            self.table.score(self.premium[1]), self.table.score(self.premium[0])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

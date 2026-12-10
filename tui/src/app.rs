@@ -1,18 +1,20 @@
-//! Application state and input. Drawing lives in `screens`, so every key
-//! decision here is testable without a terminal.
+//! Application state, sorting/filtering, stable selection, and input handling.
+//! Pure drawing lives in `screens`; daemon RPCs live in `worker`.
 
 use crate::client::Client;
 use crate::format;
+use crate::input::{InputField, PickerOption, PickerState};
 use crate::model::*;
 use crate::theme::{Theme, Tone};
+use crate::worker::{ActionReq, ActiveAction, RefreshPayload, RefreshReq, Worker};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Value};
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const TOAST: Duration = Duration::from_secs(3);
 const BODY_TTL: Duration = Duration::from_secs(5);
+const TIER_CYCLE: [&str; 5] = ["premium", "ss", "free", "recommend", "custom"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -40,6 +42,13 @@ impl Screen {
         Screen::Firewall,
     ];
 
+    pub fn index(self) -> usize {
+        Screen::ALL
+            .iter()
+            .position(|item| *item == self)
+            .unwrap_or(0)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Screen::Ports => "ports",
@@ -57,37 +66,186 @@ impl Screen {
     pub fn title(self) -> &'static str {
         match self {
             Screen::Ports => "every public port, its upstream and its health",
-            Screen::Nodes => "the inventory, ranked by measured latency",
+            Screen::Nodes => "inventory, ranked by score and latency",
             Screen::Check => "liveness of each port, or the whole public path",
             Screen::Lines => "host:port:user:pass rows for the client",
             Screen::Secrets => "one password per port, with age and grace",
-            Screen::Live => "tunnels that are open right now",
+            Screen::Live => "tunnels open right now",
             Screen::Logs => "recent daemon journal and engine output",
             Screen::Settings => "tunables",
-            Screen::Firewall => "the rules the assigned range needs",
+            Screen::Firewall => "rules for the assigned port range",
         }
     }
 
     pub fn keys(self) -> &'static str {
         match self {
-            Screen::Ports => "⏎ open  a add  m move  d remove  p pin  c path  y show",
-            Screen::Nodes => "p probe  P all  e on/off  x remove  i import  u uri",
-            Screen::Check => "l liveness  c full path  R again",
-            Screen::Lines => "y show  w save file",
-            Screen::Secrets => "r rotate  R all  y show row",
-            Screen::Live => "space pause  R refresh",
-            Screen::Logs => "f follow  R refresh",
-            Screen::Settings => "⏎ edit",
-            Screen::Firewall => "c copy rule",
+            Screen::Ports => "⏎ open  a add  m move  d rm  p pin  r rot  s sort  c path  y copy",
+            Screen::Nodes => "p probe  P all  b bind  e on/off  x rm  s sort  t tier  i imp  u uri",
+            Screen::Check => "⏎ detail  l liveness  c full path",
+            Screen::Lines => "v mask/show  y copy  w save 0600",
+            Screen::Secrets => "r rotate  R all  y copy row",
+            Screen::Live => "space pause  s sort  R refresh",
+            Screen::Logs => "f follow  e level  / filter  R refresh",
+            Screen::Settings => "⏎ edit/toggle  R refresh",
+            Screen::Firewall => "c copy rule  ⏎ show  R refresh",
         }
     }
 
-    pub fn selectable(self) -> bool {
+    pub fn auto_refreshes(self) -> bool {
         matches!(
             self,
-            Screen::Ports | Screen::Nodes | Screen::Secrets | Screen::Live
+            Screen::Ports | Screen::Nodes | Screen::Secrets | Screen::Live | Screen::Logs
         )
     }
+
+    pub fn filterable(self) -> bool {
+        matches!(
+            self,
+            Screen::Ports | Screen::Nodes | Screen::Lines | Screen::Logs
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortSort {
+    #[default]
+    Port,
+    Latency,
+    Health,
+    Sessions,
+    Tier,
+}
+
+impl PortSort {
+    pub fn next(self) -> Self {
+        match self {
+            PortSort::Port => PortSort::Latency,
+            PortSort::Latency => PortSort::Health,
+            PortSort::Health => PortSort::Sessions,
+            PortSort::Sessions => PortSort::Tier,
+            PortSort::Tier => PortSort::Port,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PortSort::Port => "port",
+            PortSort::Latency => "latency",
+            PortSort::Health => "health",
+            PortSort::Sessions => "sessions",
+            PortSort::Tier => "tier",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodeSort {
+    #[default]
+    Score,
+    Latency,
+    State,
+    Tier,
+}
+
+impl NodeSort {
+    pub fn next(self) -> Self {
+        match self {
+            NodeSort::Score => NodeSort::Latency,
+            NodeSort::Latency => NodeSort::State,
+            NodeSort::State => NodeSort::Tier,
+            NodeSort::Tier => NodeSort::Score,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NodeSort::Score => "score",
+            NodeSort::Latency => "latency",
+            NodeSort::State => "state",
+            NodeSort::Tier => "tier",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveSort {
+    #[default]
+    Download,
+    Upload,
+    Port,
+}
+
+impl LiveSort {
+    pub fn next(self) -> Self {
+        match self {
+            LiveSort::Download => LiveSort::Upload,
+            LiveSort::Upload => LiveSort::Port,
+            LiveSort::Port => LiveSort::Download,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LiveSort::Download => "down",
+            LiveSort::Upload => "up",
+            LiveSort::Port => "port",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogLevel {
+    #[default]
+    All,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    pub fn next(self) -> Self {
+        match self {
+            LogLevel::All => LogLevel::Warn,
+            LogLevel::Warn => LogLevel::Error,
+            LogLevel::Error => LogLevel::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LogLevel::All => "all",
+            LogLevel::Warn => "warn+",
+            LogLevel::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectionAnchor {
+    Port(u16),
+    Node(String),
+    Setting(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerAction {
+    MovePort(u16),
+    AddPort(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    RemovePort(u16),
+    RemoveNode(String),
+    RotateAll,
+    RestartEngine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptAction {
+    Import,
+    SaveLines,
+    EditSetting(String),
+    AddUri,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,31 +254,34 @@ pub enum Overlay {
     None,
     Help,
     Palette {
-        query: String,
+        query: InputField,
         index: usize,
     },
-    Modal {
+    Composer {
+        input: InputField,
+    },
+    Picker {
+        state: PickerState,
+        action: PickerAction,
+    },
+    Confirm {
+        title: String,
+        lines: Vec<String>,
+        required_word: Option<String>,
+        input: InputField,
+        action: ConfirmAction,
+    },
+    Prompt {
         title: String,
         lines: Vec<String>,
         prompt: String,
-        input: String,
-        action: ModalAction,
-    },
-    Composer {
-        text: String,
+        input: InputField,
+        action: PromptAction,
     },
     Reveal {
         title: String,
         body: Vec<String>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModalAction {
-    RemovePort(u16),
-    MovePort(u16),
-    AddPort(u16),
-    ConfirmRotateAll,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +293,8 @@ pub enum Command {
     ProbePorts,
     ChainPorts,
     AddPort,
+    BindSelectedNode,
+    AddUri,
     MovePort(u16),
     RemovePort(u16),
     PinPort(u16),
@@ -145,15 +308,7 @@ pub enum Command {
     RestartEngine,
 }
 
-pub struct Pending {
-    pub label: String,
-    pub op: String,
-    pub rx: Receiver<Result<Value, String>>,
-    pub started: Instant,
-}
-
 pub struct App {
-    pub client: Arc<Client>,
     pub theme: Theme,
     pub offline: bool,
     pub screen: Screen,
@@ -170,9 +325,18 @@ pub struct App {
     pub selected: usize,
     pub offset: usize,
     pub filter: String,
+    pub port_sort: PortSort,
+    pub node_sort: NodeSort,
+    pub live_sort: LiveSort,
+    pub tier_filter: Option<&'static str>,
+    pub log_level: LogLevel,
+    pub secrets_visible: bool,
+    pub dl_rate_bps: Option<u64>,
+    pub ul_rate_bps: Option<u64>,
+    prev_live: Option<(u64, u64, Instant)>,
     pub message: Option<(String, Tone, Instant)>,
     pub overlay: Overlay,
-    pub pending: Option<Pending>,
+    pub pending: Option<ActiveAction>,
     pub spinner: usize,
     pub quit: bool,
     pub width: usize,
@@ -181,12 +345,17 @@ pub struct App {
     pub banner: Option<String>,
     pub following: bool,
     pub paused: bool,
+    pub dirty: bool,
+    pub refreshing: bool,
+    clipboard: Option<String>,
+    refresh_gen: u64,
+    next_action_id: u64,
+    worker: Worker,
 }
 
 impl App {
     pub fn new(client: Arc<Client>, theme: Theme) -> Self {
         App {
-            client,
             theme,
             offline: false,
             screen: Screen::Ports,
@@ -203,6 +372,15 @@ impl App {
             selected: 0,
             offset: 0,
             filter: String::new(),
+            port_sort: PortSort::Port,
+            node_sort: NodeSort::Score,
+            live_sort: LiveSort::Download,
+            tier_filter: None,
+            log_level: LogLevel::All,
+            secrets_visible: false,
+            dl_rate_bps: None,
+            ul_rate_bps: None,
+            prev_live: None,
             message: None,
             overlay: Overlay::None,
             pending: None,
@@ -214,13 +392,39 @@ impl App {
             banner: None,
             following: true,
             paused: false,
+            dirty: true,
+            refreshing: false,
+            clipboard: None,
+            refresh_gen: 0,
+            next_action_id: 0,
+            worker: Worker::new(client),
         }
     }
 
-    // -- talking to the daemon ---------------------------------------------
+    pub fn is_animating(&self) -> bool {
+        self.pending.is_some() || self.refreshing || self.active_toast().is_some()
+    }
+
+    pub fn active_toast(&self) -> Option<(String, Tone)> {
+        self.message
+            .as_ref()
+            .filter(|(_, _, at)| at.elapsed() < TOAST)
+            .map(|(text, tone, _)| (text.clone(), *tone))
+    }
+
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.clipboard.take()
+    }
+
+    fn copy_to_clipboard(&mut self, text: impl Into<String>) {
+        self.clipboard = Some(text.into());
+    }
+
+    // -- toasts & worker dispatch ------------------------------------------
 
     pub fn toast(&mut self, text: impl Into<String>, tone: Tone) {
         self.message = Some((text.into(), tone, Instant::now()));
+        self.dirty = true;
     }
 
     pub fn note(&mut self, text: impl Into<String>) {
@@ -235,53 +439,133 @@ impl App {
         self.toast(text, Tone::Bad);
     }
 
-    fn spawn(&mut self, label: impl Into<String>, op: &str, args: Value, timeout: Duration) {
+    fn dispatch(&mut self, label: impl Into<String>, op: &str, args: Value, timeout: Duration) {
         if self.offline {
             return;
         }
-        let client = self.client.clone();
-        let name = op.to_string();
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(client.call_within(&name, args, timeout));
-        });
-        self.pending = Some(Pending {
-            label: label.into(),
-            op: op.to_string(),
-            rx,
+        self.next_action_id = self.next_action_id.wrapping_add(1);
+        let id = self.next_action_id;
+        let label = label.into();
+        self.pending = Some(ActiveAction {
+            id,
+            label: label.clone(),
             started: Instant::now(),
         });
+        self.worker.send_action(ActionReq {
+            id,
+            label,
+            op: op.to_string(),
+            args,
+            timeout,
+        });
+        self.dirty = true;
     }
 
     pub fn poll(&mut self) {
-        self.spinner = self.spinner.wrapping_add(1);
-        let Some(pending) = &self.pending else {
-            return;
-        };
-        let outcome = match pending.rx.try_recv() {
-            Ok(outcome) => outcome,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                if pending.started.elapsed() > Duration::from_secs(300) {
-                    let label = pending.label.clone();
-                    self.pending = None;
-                    self.fail(format!("{label} timed out"));
-                }
-                return;
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.pending = None;
-                self.fail("the worker stopped");
-                return;
-            }
-        };
-        let pending = self.pending.take().expect("checked above");
-        match outcome {
-            Ok(value) => self.apply_result(&pending.op, value, &pending.label),
-            Err(error) => {
-                self.banner = Some(error.clone());
-                self.fail(error)
+        if let Some((_, _, at)) = &self.message {
+            if at.elapsed() >= TOAST {
+                self.message = None;
+                self.dirty = true;
             }
         }
+
+        if self.pending.is_some() || self.refreshing {
+            self.spinner = self.spinner.wrapping_add(1);
+            self.dirty = true;
+        }
+
+        self.poll_refreshes();
+        self.poll_actions();
+    }
+
+    fn poll_refreshes(&mut self) {
+        let replies = self.worker.drain_refreshes();
+        for reply in replies {
+            match reply.status {
+                Ok(status) => {
+                    self.status = status;
+                    self.banner = None;
+                }
+                Err(error) => {
+                    self.banner = Some(error);
+                }
+            }
+            if reply.gen != self.refresh_gen {
+                continue;
+            }
+            let anchor = self.capture_anchor();
+            self.refreshing = false;
+            match reply.body {
+                Ok(RefreshPayload::Ports(ports, maybe_nodes)) => {
+                    self.ports = ports;
+                    if let Some(nodes) = maybe_nodes {
+                        self.nodes = nodes;
+                    }
+                }
+                Ok(RefreshPayload::Nodes(nodes)) => self.nodes = nodes,
+                Ok(RefreshPayload::Live(live)) => {
+                    self.update_live_rates(&live);
+                    self.live = live;
+                }
+                Ok(RefreshPayload::Secrets(secrets)) => self.secrets = secrets,
+                Ok(RefreshPayload::Lines(lines)) => self.lines = lines,
+                Ok(RefreshPayload::Settings(mut settings)) => {
+                    settings.sort_by(|a, b| a.0.cmp(&b.0));
+                    self.settings = settings;
+                }
+                Ok(RefreshPayload::Firewall(rules)) => self.firewall = rules,
+                Ok(RefreshPayload::Logs(Some(logs))) => {
+                    self.logs = logs;
+                    if self.following {
+                        self.selected = self.row_count().saturating_sub(1);
+                    }
+                }
+                Ok(RefreshPayload::Logs(None)) | Ok(RefreshPayload::Check) => {}
+                Err(error) => {
+                    self.banner = Some(error);
+                }
+            }
+            self.restore_anchor(anchor);
+            self.body_refreshed = Instant::now();
+            self.clamp();
+            self.dirty = true;
+        }
+    }
+
+    fn poll_actions(&mut self) {
+        if let Some(active) = &self.pending {
+            if active.started.elapsed() > Duration::from_secs(300) {
+                let label = active.label.clone();
+                self.pending = None;
+                self.fail(format!("{label} timed out"));
+            }
+        }
+        let replies = self.worker.drain_actions();
+        for reply in replies {
+            if self.pending.as_ref().map(|a| a.id) == Some(reply.id) {
+                self.pending = None;
+            }
+            self.dirty = true;
+            match reply.outcome {
+                Ok(value) => self.apply_result(&reply.op, value, &reply.label),
+                Err(error) => {
+                    self.banner = Some(error.clone());
+                    self.fail(error);
+                }
+            }
+        }
+    }
+
+    fn update_live_rates(&mut self, next: &LiveData) {
+        let now = Instant::now();
+        if let Some((prev_dl, prev_ul, prev_at)) = self.prev_live {
+            let secs = now.duration_since(prev_at).as_secs_f64();
+            if secs >= 0.5 && next.download >= prev_dl && next.upload >= prev_ul {
+                self.dl_rate_bps = Some(((next.download - prev_dl) as f64 / secs) as u64);
+                self.ul_rate_bps = Some(((next.upload - prev_ul) as f64 / secs) as u64);
+            }
+        }
+        self.prev_live = Some((next.download, next.upload, now));
     }
 
     fn apply_result(&mut self, op: &str, value: Value, label: &str) {
@@ -311,6 +595,18 @@ impl App {
                     self.warn(format!("{label}: {failed} port(s) failed"));
                 }
             }
+            "export" => {
+                let text = value.as_str().unwrap_or("");
+                let rows: Vec<String> = text.lines().map(str::to_string).collect();
+                if rows.is_empty() {
+                    self.warn("no proxy line available (set public_host)");
+                } else {
+                    self.copy_to_clipboard(rows.join("\n"));
+                    self.note("copied to clipboard");
+                    self.reveal(label, rows);
+                }
+                return;
+            }
             "node.probe" => {
                 if let Some(map) = value.as_object() {
                     let total = map.len();
@@ -328,15 +624,26 @@ impl App {
                     .map(|items| items.len())
                     .unwrap_or(0);
                 let grace = value.get("grace_s").and_then(Value::as_i64).unwrap_or(0);
-                let first = value
+                let lines: Vec<String> = value
                     .get("lines")
                     .and_then(Value::as_array)
-                    .and_then(|lines| lines.first())
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 self.note(format!("rotated {ports} port(s), old valid {grace}s"));
-                if let Some(line) = first {
-                    self.reveal("new line", vec![line]);
+                if !lines.is_empty() {
+                    self.copy_to_clipboard(lines.join("\n"));
+                    let title = if lines.len() == 1 {
+                        "new line (copied)"
+                    } else {
+                        "new lines (copied)"
+                    };
+                    self.reveal(title, lines);
                 }
             }
             "slot.add" | "slot.swap" | "slot.rm" | "slot.pin" | "node.enable" | "node.rm" => {
@@ -347,10 +654,16 @@ impl App {
                         let old = value.get("old").and_then(Value::as_str).unwrap_or("");
                         let new = value.get("new").and_then(Value::as_str).unwrap_or("");
                         if old.is_empty() {
-                            format!("port {port} done")
+                            format!("port {port} updated")
                         } else {
                             format!("port {port}: {old} -> {new}")
                         }
+                    })
+                    .or_else(|| {
+                        value
+                            .get("removed")
+                            .and_then(Value::as_str)
+                            .map(|id| format!("removed {id}"))
                     })
                     .or_else(|| {
                         value
@@ -382,10 +695,20 @@ impl App {
                 }
             }
             "engine.restart" => self.note("engine restarted"),
-            "settings.set" => self.note("setting saved"),
+            "settings.set" => {
+                let restart = value
+                    .get("restart_required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if restart {
+                    self.warn("setting saved (restart relayd to apply)");
+                } else {
+                    self.note("setting saved");
+                }
+            }
             _ => self.note(label.to_string()),
         }
-        self.body_refreshed = Instant::now() - BODY_TTL;
+        self.refresh();
     }
 
     pub fn reveal(&mut self, title: &str, body: Vec<String>) {
@@ -393,148 +716,237 @@ impl App {
             title: title.to_string(),
             body,
         };
+        self.dirty = true;
     }
 
-    /// Reload whatever the current screen shows. Header data comes along.
     pub fn refresh(&mut self) {
         if self.offline {
             return;
         }
-        let status = self
-            .client
-            .call_within("status", json!({}), Duration::from_secs(5));
-        match status {
-            Ok(value) => {
-                if let Ok(parsed) = serde_json::from_value::<Status>(value) {
-                    self.status = parsed;
-                }
-                self.banner = None;
-            }
-            Err(error) => {
-                self.banner = Some(error);
-            }
-        }
-        let result = match self.screen {
-            Screen::Ports => self
-                .client
-                .call_within("ports", json!({}), Duration::from_secs(5))
-                .map(|value| {
-                    self.ports = serde_json::from_value::<Vec<PortRow>>(value).unwrap_or_default();
-                }),
-            Screen::Nodes => self
-                .client
-                .call_within("nodes", json!({}), Duration::from_secs(5))
-                .map(|value| {
-                    self.nodes = serde_json::from_value::<Vec<NodeRow>>(value).unwrap_or_default();
-                }),
-            Screen::Live => self
-                .client
-                .call_within("live", json!({}), Duration::from_secs(5))
-                .map(|value| {
-                    self.live = serde_json::from_value::<LiveData>(value).unwrap_or_default();
-                }),
-            Screen::Secrets => self
-                .client
-                .call_within("cred.list", json!({}), Duration::from_secs(5))
-                .map(|value| {
-                    self.secrets = serde_json::from_value::<SecretData>(value).unwrap_or_default();
-                }),
-            Screen::Lines => self
-                .client
-                .call_within("export", json!({}), Duration::from_secs(5))
-                .map(|value| {
-                    self.lines = value
-                        .as_str()
-                        .unwrap_or("")
-                        .lines()
-                        .map(str::to_string)
-                        .collect();
-                }),
-            Screen::Settings => self
-                .client
-                .call_within("settings.get", json!({}), Duration::from_secs(5))
-                .map(|value| {
-                    if let Some(map) = value.as_object() {
-                        self.settings = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    }
-                }),
-            Screen::Firewall => self
-                .client
-                .call_within("firewall", json!({}), Duration::from_secs(5))
-                .map(|value| {
-                    self.firewall = value
-                        .get("rules")
-                        .and_then(Value::as_array)
-                        .map(|rules| {
-                            rules
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                }),
-            Screen::Logs => {
-                if self.following {
-                    self.logs = read_logs();
-                }
-                Ok(())
-            }
-            Screen::Check => Ok(()),
-        };
-        if let Err(error) = result {
-            self.banner = Some(error);
-        }
-        self.body_refreshed = Instant::now();
-        self.clamp();
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        self.refreshing = true;
+        self.dirty = true;
+        self.worker.send_refresh(RefreshReq {
+            gen: self.refresh_gen,
+            screen: self.screen,
+            root: self.status.root.clone(),
+            follow_logs: self.following || self.logs.is_empty(),
+            also_nodes: self.screen == Screen::Ports && self.nodes.is_empty(),
+        });
     }
 
     pub fn tick(&mut self) {
         self.poll();
-        if self.screen.selectable()
-            && self.body_refreshed.elapsed() > BODY_TTL
-            && self.pending.is_none()
-        {
+        if self.offline || self.refreshing || self.pending.is_some() {
+            return;
+        }
+        if self.screen == Screen::Live && self.paused {
+            return;
+        }
+        if self.screen == Screen::Logs && !self.following {
+            return;
+        }
+        if self.screen.auto_refreshes() && self.body_refreshed.elapsed() >= BODY_TTL {
             self.refresh();
         }
     }
 
-    // -- selection ---------------------------------------------------------
+    // -- stable selection & sorted/filtered views --------------------------
+
+    fn capture_anchor(&self) -> Option<SelectionAnchor> {
+        match self.screen {
+            Screen::Ports => self
+                .selected_port()
+                .map(|row| SelectionAnchor::Port(row.port)),
+            Screen::Nodes => self
+                .selected_node()
+                .map(|row| SelectionAnchor::Node(row.id)),
+            Screen::Secrets => self
+                .secrets
+                .ports
+                .get(self.selected)
+                .map(|row| SelectionAnchor::Port(row.port)),
+            Screen::Settings => self
+                .settings
+                .get(self.selected)
+                .map(|(key, _)| SelectionAnchor::Setting(key.clone())),
+            _ => None,
+        }
+    }
+
+    fn restore_anchor(&mut self, anchor: Option<SelectionAnchor>) {
+        let Some(anchor) = anchor else {
+            return;
+        };
+        let pos = match (self.screen, anchor) {
+            (Screen::Ports, SelectionAnchor::Port(port)) => self
+                .filtered_ports()
+                .iter()
+                .position(|row| row.port == port),
+            (Screen::Nodes, SelectionAnchor::Node(id)) => {
+                self.filtered_nodes().iter().position(|row| row.id == id)
+            }
+            (Screen::Secrets, SelectionAnchor::Port(port)) => {
+                self.secrets.ports.iter().position(|row| row.port == port)
+            }
+            (Screen::Settings, SelectionAnchor::Setting(key)) => {
+                self.settings.iter().position(|(k, _)| k == &key)
+            }
+            _ => None,
+        };
+        if let Some(index) = pos {
+            self.selected = index;
+        }
+    }
 
     pub fn row_count(&self) -> usize {
         match self.screen {
             Screen::Ports => self.filtered_ports().len(),
             Screen::Nodes => self.filtered_nodes().len(),
             Screen::Secrets => self.secrets.ports.len(),
-            Screen::Live => self.live.connections.len(),
+            Screen::Live => self.sorted_live().len(),
             Screen::Check => self.check.len(),
-            _ => 0,
+            Screen::Lines => self.filtered_lines().len(),
+            Screen::Logs => self.filtered_logs().len(),
+            Screen::Settings => self.settings.len(),
+            Screen::Firewall => self.firewall.len(),
         }
     }
 
     pub fn filtered_ports(&self) -> Vec<PortRow> {
         let needle = self.filter.to_lowercase();
-        self.ports
+        let mut rows: Vec<PortRow> = self
+            .ports
             .iter()
             .filter(|row| {
                 needle.is_empty()
                     || row.node.to_lowercase().contains(&needle)
                     || row.port.to_string().contains(&needle)
                     || row.tier.to_lowercase().contains(&needle)
+                    || row.exit_ip.to_lowercase().contains(&needle)
             })
             .cloned()
-            .collect()
+            .collect();
+        match self.port_sort {
+            PortSort::Port => rows.sort_by_key(|row| row.port),
+            PortSort::Latency => rows.sort_by(|a, b| {
+                let la = a.latency_ms.unwrap_or(f64::INFINITY);
+                let lb = b.latency_ms.unwrap_or(f64::INFINITY);
+                la.total_cmp(&lb).then_with(|| a.port.cmp(&b.port))
+            }),
+            PortSort::Health => rows.sort_by(|a, b| {
+                // Unbound & unhealthy first so failures jump to the top.
+                let rank = |r: &PortRow| -> u8 {
+                    if !r.bound {
+                        0
+                    } else if !r.healthy {
+                        1
+                    } else if r.chain_ok == Some(false) {
+                        2
+                    } else {
+                        3
+                    }
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| b.failures.cmp(&a.failures))
+                    .then_with(|| a.port.cmp(&b.port))
+            }),
+            PortSort::Sessions => {
+                rows.sort_by(|a, b| b.tunnels.cmp(&a.tunnels).then_with(|| a.port.cmp(&b.port)))
+            }
+            PortSort::Tier => {
+                rows.sort_by(|a, b| a.tier.cmp(&b.tier).then_with(|| a.port.cmp(&b.port)))
+            }
+        }
+        rows
     }
 
     pub fn filtered_nodes(&self) -> Vec<NodeRow> {
         let needle = self.filter.to_lowercase();
-        self.nodes
+        let mut rows: Vec<NodeRow> = self
+            .nodes
             .iter()
             .filter(|row| {
+                if let Some(tier) = self.tier_filter {
+                    if row.tier != tier {
+                        return false;
+                    }
+                }
                 needle.is_empty()
                     || row.id.to_lowercase().contains(&needle)
                     || row.server.to_lowercase().contains(&needle)
                     || row.tier.to_lowercase().contains(&needle)
+                    || row.scheme.to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect();
+        match self.node_sort {
+            NodeSort::Score => {
+                rows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)))
+            }
+            NodeSort::Latency => rows.sort_by(|a, b| {
+                let la = a.latency_ms.unwrap_or(f64::INFINITY);
+                let lb = b.latency_ms.unwrap_or(f64::INFINITY);
+                la.total_cmp(&lb).then_with(|| a.id.cmp(&b.id))
+            }),
+            NodeSort::State => rows.sort_by(|a, b| {
+                let rank = |r: &NodeRow| -> u8 {
+                    if r.assigned {
+                        0
+                    } else if r.enabled && !r.quarantined && r.in_engine {
+                        1
+                    } else if r.enabled && !r.quarantined {
+                        2
+                    } else if r.quarantined {
+                        3
+                    } else {
+                        4
+                    }
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| b.score.total_cmp(&a.score))
+            }),
+            NodeSort::Tier => rows.sort_by(|a, b| {
+                a.tier
+                    .cmp(&b.tier)
+                    .then_with(|| b.score.total_cmp(&a.score))
+            }),
+        }
+        rows
+    }
+
+    pub fn sorted_live(&self) -> Vec<Connection> {
+        let mut rows = self.live.connections.clone();
+        match self.live_sort {
+            LiveSort::Download => rows.sort_by_key(|row| std::cmp::Reverse(row.download)),
+            LiveSort::Upload => rows.sort_by_key(|row| std::cmp::Reverse(row.upload)),
+            LiveSort::Port => rows.sort_by_key(|row| row.port.unwrap_or(u16::MAX)),
+        }
+        rows
+    }
+
+    pub fn filtered_lines(&self) -> Vec<String> {
+        let needle = self.filter.to_lowercase();
+        self.lines
+            .iter()
+            .filter(|line| needle.is_empty() || line.to_lowercase().contains(&needle))
+            .cloned()
+            .collect()
+    }
+
+    pub fn filtered_logs(&self) -> Vec<String> {
+        let needle = self.filter.to_lowercase();
+        self.logs
+            .iter()
+            .filter(|line| {
+                let level_ok = match self.log_level {
+                    LogLevel::All => true,
+                    LogLevel::Warn => line.contains("WARNING") || line.contains("ERROR"),
+                    LogLevel::Error => line.contains("ERROR"),
+                };
+                level_ok && (needle.is_empty() || line.to_lowercase().contains(&needle))
             })
             .cloned()
             .collect()
@@ -566,14 +978,17 @@ impl App {
     }
 
     pub fn rows_height(&self) -> usize {
-        // header, blank, title, column header, rule, blank, key bar, plus the
-        // detail block when the ports screen has room for it.
-        let chrome = 5;
-        let detail = if self.screen == Screen::Ports && self.detail_visible() {
-            4
-        } else {
-            0
-        };
+        let mut chrome = 5usize;
+        if self.banner.is_some() {
+            chrome += 1;
+        }
+        if matches!(
+            self.screen,
+            Screen::Nodes | Screen::Secrets | Screen::Live | Screen::Lines | Screen::Logs
+        ) {
+            chrome += 1;
+        }
+        let detail = if self.detail_visible() { 4 } else { 0 };
         self.height.saturating_sub(chrome + detail).max(1)
     }
 
@@ -586,34 +1001,81 @@ impl App {
         if total == 0 {
             return;
         }
-        let next = (self.selected as isize + delta).clamp(0, total - 1);
-        self.selected = next as usize;
+        let next = (self.selected as isize + delta).clamp(0, total - 1) as usize;
+        if self.screen == Screen::Logs && next < self.selected {
+            self.following = false;
+        }
+        self.selected = next;
         self.clamp();
+        self.dirty = true;
     }
 
     pub fn screen_by(&mut self, delta: isize) {
-        let index = Screen::ALL
-            .iter()
-            .position(|item| *item == self.screen)
-            .unwrap_or(0) as isize;
+        let index = self.screen.index() as isize;
         let next = (index + delta).rem_euclid(Screen::ALL.len() as isize) as usize;
         self.switch(Screen::ALL[next]);
     }
 
     pub fn switch(&mut self, screen: Screen) {
         self.screen = screen;
-        self.selected = 0;
+        self.selected = if screen == Screen::Logs && self.following {
+            self.logs.len().saturating_sub(1)
+        } else {
+            0
+        };
         self.offset = 0;
         self.filter.clear();
+        self.dirty = true;
         self.refresh();
+    }
+
+    fn cycle_sort(&mut self) {
+        let anchor = self.capture_anchor();
+        match self.screen {
+            Screen::Ports => {
+                self.port_sort = self.port_sort.next();
+                self.note(format!("sorted ports by {}", self.port_sort.label()));
+            }
+            Screen::Nodes => {
+                self.node_sort = self.node_sort.next();
+                self.note(format!("sorted nodes by {}", self.node_sort.label()));
+            }
+            Screen::Live => {
+                self.live_sort = self.live_sort.next();
+                self.note(format!("sorted tunnels by {}", self.live_sort.label()));
+            }
+            _ => return,
+        }
+        self.restore_anchor(anchor);
+        self.clamp();
+    }
+
+    fn cycle_tier(&mut self) {
+        let anchor = self.capture_anchor();
+        self.tier_filter = match self.tier_filter {
+            None => Some(TIER_CYCLE[0]),
+            Some(current) => TIER_CYCLE
+                .iter()
+                .position(|item| *item == current)
+                .and_then(|idx| TIER_CYCLE.get(idx + 1).copied()),
+        };
+        self.restore_anchor(anchor);
+        self.clamp();
+        self.dirty = true;
+    }
+
+    fn next_free_port(&self) -> Option<u16> {
+        let used: Vec<u16> = self.ports.iter().map(|row| row.port).collect();
+        (4001..=4100).find(|port| !used.contains(port))
     }
 
     // -- commands ----------------------------------------------------------
 
     pub fn run(&mut self, command: Command) {
+        self.dirty = true;
         match command {
             Command::Rotate(port) => {
-                self.spawn(
+                self.dispatch(
                     format!("rotate {port}"),
                     "cred.rotate",
                     json!({"port": port}),
@@ -621,17 +1083,21 @@ impl App {
                 );
             }
             Command::RotateAll => {
-                self.spawn(
-                    "rotate all",
-                    "cred.rotate",
-                    json!({"all_ports": true}),
-                    Duration::from_secs(60),
-                );
+                self.overlay = Overlay::Confirm {
+                    title: "rotate every port".into(),
+                    lines: vec![
+                        format!("{} ports will receive fresh secrets", self.ports.len()),
+                        "clients keep working during the grace window".into(),
+                    ],
+                    required_word: Some("all".into()),
+                    input: InputField::default(),
+                    action: ConfirmAction::RotateAll,
+                };
             }
             Command::ProbeNode(index) => {
                 if let Some(node) = self.filtered_nodes().get(index) {
                     let id = node.id.clone();
-                    self.spawn(
+                    self.dispatch(
                         format!("probe {id}"),
                         "node.probe",
                         json!({"node_ids": [id]}),
@@ -640,7 +1106,7 @@ impl App {
                 }
             }
             Command::ProbeAllNodes => {
-                self.spawn(
+                self.dispatch(
                     "probe all nodes",
                     "node.probe",
                     json!({}),
@@ -648,65 +1114,49 @@ impl App {
                 );
             }
             Command::ProbePorts => {
-                self.spawn("liveness", "probe", json!({}), Duration::from_secs(600));
+                self.dispatch("liveness", "probe", json!({}), Duration::from_secs(600));
             }
             Command::ChainPorts => {
-                self.spawn("full path", "chain", json!({}), Duration::from_secs(600));
+                self.dispatch("full path", "chain", json!({}), Duration::from_secs(600));
             }
-            Command::AddPort => {
-                let used: Vec<u16> = self.ports.iter().map(|row| row.port).collect();
-                let free = (4001..=4100)
-                    .find(|port| !used.contains(port))
-                    .unwrap_or(4026);
-                let best = self
-                    .nodes
-                    .iter()
-                    .filter(|row| row.enabled && !row.assigned)
-                    .max_by(|a, b| a.score.partial_cmp(&b.score).unwrap())
-                    .map(|row| row.id.clone())
-                    .unwrap_or_default();
-                self.overlay = Overlay::Modal {
-                    title: format!("add {free}"),
-                    lines: vec![
-                        format!(
-                            "best available: {}",
-                            if best.is_empty() { "(none)" } else { &best }
-                        ),
-                        "type a node id, or press enter for the best one".into(),
-                    ],
-                    prompt: "node".into(),
-                    input: String::new(),
-                    action: ModalAction::AddPort(free),
+            Command::AddPort => self.open_add_port_picker(),
+            Command::BindSelectedNode => {
+                let Some(node) = self.selected_node() else {
+                    self.warn("no node selected");
+                    return;
                 };
-            }
-            Command::MovePort(port) => {
-                let backups = self
-                    .selected_port()
-                    .map(|row| row.backups)
-                    .unwrap_or_default();
-                if backups.is_empty() {
-                    self.warn("no backup candidate of the same tier");
+                if !node.enabled {
+                    self.warn(format!("{} is disabled — enable it first", node.id));
                     return;
                 }
-                self.overlay = Overlay::Modal {
-                    title: format!("move {port}"),
-                    lines: backups
-                        .iter()
-                        .enumerate()
-                        .map(|(index, id)| format!("{}. {id}", index + 1))
-                        .collect(),
-                    prompt: "node id or number".into(),
-                    input: String::new(),
-                    action: ModalAction::MovePort(port),
+                let Some(free) = self.next_free_port() else {
+                    self.warn("all public ports 4001-4100 are assigned");
+                    return;
+                };
+                self.dispatch(
+                    format!("bind {free} -> {}", node.id),
+                    "slot.add",
+                    json!({"port": free, "node_id": node.id}),
+                    Duration::from_secs(120),
+                );
+            }
+            Command::AddUri => {
+                self.overlay = Overlay::Prompt {
+                    title: "add share link".into(),
+                    lines: vec!["paste a vless://, vmess://, ss:// or hy2:// URI".into()],
+                    prompt: "uri".into(),
+                    input: InputField::default(),
+                    action: PromptAction::AddUri,
                 };
             }
+            Command::MovePort(port) => self.open_move_port_picker(port),
             Command::RemovePort(port) => {
-                self.overlay = Overlay::Modal {
-                    title: format!("remove {port}"),
+                self.overlay = Overlay::Confirm {
+                    title: format!("remove port {port}"),
                     lines: vec!["this unbinds the listener and forgets its secret".into()],
-                    prompt: format!("type {port} to confirm"),
-                    input: String::new(),
-                    action: ModalAction::RemovePort(port),
+                    required_word: Some(port.to_string()),
+                    input: InputField::default(),
+                    action: ConfirmAction::RemovePort(port),
                 };
             }
             Command::PinPort(port) => {
@@ -716,8 +1166,8 @@ impl App {
                     .find(|row| row.port == port)
                     .map(|row| row.pinned)
                     .unwrap_or(false);
-                self.spawn(
-                    format!("pin {port}"),
+                self.dispatch(
+                    format!("{} {port}", if pinned { "unpin" } else { "pin" }),
                     "slot.pin",
                     json!({"port": port, "pinned": !pinned}),
                     Duration::from_secs(15),
@@ -727,7 +1177,7 @@ impl App {
                 if let Some(node) = self.filtered_nodes().get(index) {
                     let id = node.id.clone();
                     let enabled = !node.enabled;
-                    self.spawn(
+                    self.dispatch(
                         format!("{} {id}", if enabled { "enable" } else { "disable" }),
                         "node.enable",
                         json!({"node_id": id, "enabled": enabled}),
@@ -737,111 +1187,320 @@ impl App {
             }
             Command::RemoveNode(index) => {
                 if let Some(node) = self.filtered_nodes().get(index) {
-                    let id = node.id.clone();
-                    self.spawn(
-                        format!("remove {id}"),
-                        "node.rm",
-                        json!({"node_id": id}),
-                        Duration::from_secs(60),
-                    );
+                    if node.assigned {
+                        self.warn(format!(
+                            "{} is assigned to a port; move or remove the port first",
+                            node.id
+                        ));
+                        return;
+                    }
+                    self.overlay = Overlay::Confirm {
+                        title: format!("remove {}", node.id),
+                        lines: vec![format!(
+                            "delete {} ({} · {}) from nodes.json?",
+                            node.id, node.tier, node.scheme
+                        )],
+                        required_word: None,
+                        input: InputField::default(),
+                        action: ConfirmAction::RemoveNode(node.id.clone()),
+                    };
                 }
             }
             Command::Import => {
-                self.overlay = Overlay::Modal {
+                self.overlay = Overlay::Prompt {
                     title: "import inventory".into(),
-                    lines: vec!["path to a JSON file with shadowsocks / vless sections".into()],
+                    lines: vec!["path to a JSON file or share-link list".into()],
                     prompt: "file".into(),
-                    input: "seeds/inventory.json".into(),
-                    action: ModalAction::AddPort(0),
+                    input: InputField::new("seeds/inventory.json"),
+                    action: PromptAction::Import,
                 };
             }
             Command::SaveLines => {
                 if self.lines.is_empty() {
-                    self.warn("no lines to save");
+                    self.warn("open the lines screen first (press 4)");
                     return;
                 }
-                self.overlay = Overlay::Modal {
+                self.overlay = Overlay::Prompt {
                     title: "save lines".into(),
                     lines: vec![format!("{} rows will be written 0600", self.lines.len())],
                     prompt: "path".into(),
-                    input: "/root/proxies.txt".into(),
-                    action: ModalAction::AddPort(1),
+                    input: InputField::new("/root/proxies.txt"),
+                    action: PromptAction::SaveLines,
                 };
             }
-            Command::Reveal => {
-                let body = self.reveal_body();
-                self.reveal("row", body);
-            }
+            Command::Reveal => self.trigger_reveal(),
             Command::EditSetting(index) => {
                 if let Some((key, value)) = self.settings.get(index).cloned() {
-                    self.overlay = Overlay::Modal {
+                    if let Value::Bool(current) = value {
+                        let mut map = serde_json::Map::new();
+                        map.insert(key.clone(), Value::Bool(!current));
+                        self.dispatch(
+                            format!("{key} = {}", !current),
+                            "settings.set",
+                            Value::Object(map),
+                            Duration::from_secs(15),
+                        );
+                        return;
+                    }
+                    let current = format_setting_value(&value);
+                    let mut lines = Vec::new();
+                    let doc = format::setting_doc(&key);
+                    if !doc.is_empty() {
+                        lines.push(doc.to_string());
+                    }
+                    lines.push(format!("current: {current}"));
+                    self.overlay = Overlay::Prompt {
                         title: format!("edit {key}"),
-                        lines: vec![format!("now: {value}")],
-                        prompt: key,
-                        input: String::new(),
-                        action: ModalAction::AddPort(2),
+                        lines,
+                        prompt: "value".into(),
+                        input: InputField::new(current),
+                        action: PromptAction::EditSetting(key),
                     };
                 }
             }
             Command::Refresh => self.refresh(),
             Command::RestartEngine => {
-                self.spawn(
-                    "restart engine",
-                    "engine.restart",
-                    json!({}),
-                    Duration::from_secs(120),
-                );
+                self.overlay = Overlay::Confirm {
+                    title: "restart sing-box engine".into(),
+                    lines: vec!["drains active tunnels briefly and rebinds all listeners".into()],
+                    required_word: None,
+                    input: InputField::default(),
+                    action: ConfirmAction::RestartEngine,
+                };
             }
         }
     }
 
-    pub fn reveal_body(&self) -> Vec<String> {
-        match self.screen {
-            Screen::Lines => self
-                .selected_row_line()
-                .map(|line| vec![line])
-                .unwrap_or_else(|| vec!["no row selected".into()]),
-            Screen::Secrets => self
-                .client
-                .call("export", json!({}))
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_string))
-                .map(|text| {
-                    let port = self.secrets.ports.get(self.selected).map(|row| row.port);
-                    text.lines()
-                        .filter(|line| match port {
-                            Some(port) => line.contains(&format!(":{port}:")),
-                            None => false,
-                        })
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_else(|| vec!["could not read the line".into()]),
-            _ => {
-                let body = self.selected_node().map(|node| {
-                    vec![
-                        format!("id      {}", node.id),
-                        format!("server  {}:{}", node.server, node.port),
-                        format!("tier    {}", node.tier),
-                        format!("score   {:.1}", node.score),
-                    ]
-                });
-                body.unwrap_or_else(|| vec!["nothing selected".into()])
-            }
-        }
-    }
-
-    fn selected_row_line(&self) -> Option<String> {
-        let port = self.selected_port()?.port;
-        self.lines
+    fn open_add_port_picker(&mut self) {
+        let Some(free) = self.next_free_port() else {
+            self.warn("all public ports 4001-4100 are assigned");
+            return;
+        };
+        let mut candidates: Vec<&NodeRow> = self
+            .nodes
             .iter()
-            .find(|line| line.contains(&format!(":{port}:")))
-            .cloned()
+            .filter(|row| row.enabled && !row.assigned && !row.quarantined)
+            .collect();
+        candidates.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        let options: Vec<PickerOption> = candidates
+            .into_iter()
+            .map(|node| PickerOption {
+                value: node.id.clone(),
+                label: node.id.clone(),
+                detail: format!(
+                    "{} · {} · {:.1}",
+                    node.tier,
+                    format::latency(node.latency_ms),
+                    node.score
+                ),
+                force: false,
+            })
+            .collect();
+        self.overlay = Overlay::Picker {
+            state: PickerState::new(
+                format!("add port {free}"),
+                "choose an available node (type to filter, enter to bind)",
+                options,
+            ),
+            action: PickerAction::AddPort(free),
+        };
     }
 
-    // -- keys --------------------------------------------------------------
+    fn open_move_port_picker(&mut self, port: u16) {
+        let Some(current) = self.ports.iter().find(|row| row.port == port).cloned() else {
+            self.warn(format!("port {port} not found"));
+            return;
+        };
+        let mut options = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(current.node.clone());
+
+        // 1. Recommended same-tier backups first
+        for backup_id in &current.backups {
+            if seen.insert(backup_id.clone()) {
+                let detail = self
+                    .nodes
+                    .iter()
+                    .find(|n| &n.id == backup_id)
+                    .map(|n| format!("backup · {} · {}", n.tier, format::latency(n.latency_ms)))
+                    .unwrap_or_else(|| format!("backup · {}", current.tier));
+                options.push(PickerOption {
+                    value: backup_id.clone(),
+                    label: backup_id.clone(),
+                    detail,
+                    force: false,
+                });
+            }
+        }
+
+        // 2. Any other enabled unassigned node (cross-tier marked force)
+        let mut others: Vec<&NodeRow> = self
+            .nodes
+            .iter()
+            .filter(|n| n.enabled && !n.quarantined && !n.assigned && !seen.contains(&n.id))
+            .collect();
+        others.sort_by(|a, b| {
+            let a_same = a.tier == current.tier;
+            let b_same = b.tier == current.tier;
+            b_same
+                .cmp(&a_same)
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+        for node in others {
+            let cross = node.tier != current.tier;
+            options.push(PickerOption {
+                value: node.id.clone(),
+                label: node.id.clone(),
+                detail: format!(
+                    "{} · {}{}",
+                    node.tier,
+                    format::latency(node.latency_ms),
+                    if cross { " · cross-tier" } else { "" }
+                ),
+                force: cross,
+            });
+        }
+
+        if options.is_empty() {
+            self.warn("no enabled replacement node available");
+            return;
+        }
+        self.overlay = Overlay::Picker {
+            state: PickerState::new(
+                format!("move port {port}"),
+                format!(
+                    "currently {} ({}) — choose replacement",
+                    current.node, current.tier
+                ),
+                options,
+            ),
+            action: PickerAction::MovePort(port),
+        };
+    }
+
+    fn trigger_reveal(&mut self) {
+        match self.screen {
+            Screen::Lines => {
+                if let Some(line) = self.filtered_lines().get(self.selected).cloned() {
+                    self.copy_to_clipboard(line.clone());
+                    self.note("copied proxy line");
+                    self.reveal("proxy line (copied)", vec![line]);
+                } else {
+                    self.warn("no row selected");
+                }
+            }
+            Screen::Ports => {
+                let Some(row) = self.selected_port() else {
+                    self.warn("no port selected");
+                    return;
+                };
+                if let Some(cached) = self
+                    .lines
+                    .iter()
+                    .find(|line| line.contains(&format!(":{}:", row.port)))
+                    .cloned()
+                {
+                    self.copy_to_clipboard(cached.clone());
+                    self.note(format!("copied port {}", row.port));
+                    self.reveal(&format!("port {} (copied)", row.port), vec![cached]);
+                } else if !self.offline {
+                    self.dispatch(
+                        format!("port {}", row.port),
+                        "export",
+                        json!({"port": row.port}),
+                        Duration::from_secs(15),
+                    );
+                } else {
+                    self.reveal(&format!("port {}", row.port), vec!["no line loaded".into()]);
+                }
+            }
+            Screen::Secrets => {
+                let Some(row) = self.secrets.ports.get(self.selected) else {
+                    self.warn("no port selected");
+                    return;
+                };
+                let port = row.port;
+                if let Some(cached) = self
+                    .lines
+                    .iter()
+                    .find(|line| line.contains(&format!(":{port}:")))
+                    .cloned()
+                {
+                    self.copy_to_clipboard(cached.clone());
+                    self.note(format!("copied port {port}"));
+                    self.reveal(&format!("port {port} (copied)"), vec![cached]);
+                } else if !self.offline {
+                    self.dispatch(
+                        format!("port {port}"),
+                        "export",
+                        json!({"port": port}),
+                        Duration::from_secs(15),
+                    );
+                } else {
+                    self.reveal(&format!("port {port}"), vec!["no line loaded".into()]);
+                }
+            }
+            Screen::Firewall => {
+                if let Some(rule) = self.firewall.get(self.selected).cloned() {
+                    self.copy_to_clipboard(rule.clone());
+                    self.note("copied firewall rule");
+                    self.reveal("firewall rule (copied)", vec![rule]);
+                } else {
+                    self.warn("no firewall rule selected");
+                }
+            }
+            Screen::Nodes => {
+                if let Some(node) = self.selected_node() {
+                    self.reveal(
+                        &node.id,
+                        vec![
+                            format!("id      {}", node.id),
+                            format!("server  {}:{}", node.server, node.port),
+                            format!("tier    {} ({})", node.tier, node.scheme),
+                            format!("latency {}", format::latency(node.latency_ms)),
+                            format!("score   {:.1}", node.score),
+                            format!("state   {}", format::node_state(&node)),
+                        ],
+                    );
+                } else {
+                    self.warn("no node selected");
+                }
+            }
+            Screen::Check => {
+                if let Some((port, row, chain)) = self.check.get(self.selected).cloned() {
+                    let lat = if chain { row.ms } else { row.latency_ms };
+                    let mut lines = vec![
+                        format!(
+                            "kind     {}",
+                            if chain {
+                                "full public path"
+                            } else {
+                                "engine liveness"
+                            }
+                        ),
+                        format!("result   {}", if row.ok { "PASS" } else { "FAIL" }),
+                        format!("latency  {}", format::latency(lat)),
+                    ];
+                    if let Some(code) = row.status {
+                        lines.push(format!("http     {code}"));
+                    }
+                    if !row.exit_ip.is_empty() {
+                        lines.push(format!("exit ip  {}", row.exit_ip));
+                    }
+                    if !row.error.is_empty() {
+                        lines.push(format!("error    {}", row.error));
+                    }
+                    self.reveal(&format!("check port {port}"), lines);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // -- keyboard handling -------------------------------------------------
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        self.dirty = true;
         if let Some(handled) = self.overlay_key(key) {
             if handled {
                 return;
@@ -851,6 +1510,10 @@ impl App {
         let modifiers = key.modifiers;
         if modifiers.contains(KeyModifiers::CONTROL) {
             match code {
+                KeyCode::Char('c') => {
+                    self.quit = true;
+                    return;
+                }
                 KeyCode::Char('p') => return self.open_palette(),
                 KeyCode::Char('r') => return self.refresh(),
                 KeyCode::Char('d') => return self.move_by(self.rows_height() as isize),
@@ -861,38 +1524,67 @@ impl App {
         match code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Esc => {
-                if self.filter.is_empty() {
-                    self.quit = true;
-                } else {
+                if !self.filter.is_empty() {
                     self.filter.clear();
                     self.clamp();
+                } else if self.screen == Screen::Nodes && self.tier_filter.is_some() {
+                    self.tier_filter = None;
+                    self.clamp();
+                } else if self.screen == Screen::Logs && self.log_level != LogLevel::All {
+                    self.log_level = LogLevel::All;
+                    self.clamp();
+                } else {
+                    self.quit = true;
                 }
             }
             KeyCode::Char('?') => self.overlay = Overlay::Help,
-            KeyCode::Tab => self.screen_by(1),
-            KeyCode::BackTab => self.screen_by(-1),
+            KeyCode::Tab | KeyCode::Right => self.screen_by(1),
+            KeyCode::BackTab | KeyCode::Left => self.screen_by(-1),
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
-            KeyCode::Char('g') => {
+            KeyCode::PageDown => self.move_by(self.rows_height() as isize),
+            KeyCode::PageUp => self.move_by(-(self.rows_height() as isize)),
+            KeyCode::Char('g') | KeyCode::Home => {
+                if self.screen == Screen::Logs {
+                    self.following = false;
+                }
                 self.selected = 0;
                 self.clamp();
             }
-            KeyCode::Char('G') => {
+            KeyCode::Char('G') | KeyCode::End => {
                 self.selected = self.row_count().saturating_sub(1);
+                self.clamp();
+            }
+            KeyCode::Char('s')
+                if matches!(self.screen, Screen::Ports | Screen::Nodes | Screen::Live) =>
+            {
+                self.cycle_sort();
+            }
+            KeyCode::Char('t') if self.screen == Screen::Nodes => self.cycle_tier(),
+            KeyCode::Char('v') if self.screen == Screen::Lines => {
+                self.secrets_visible = !self.secrets_visible;
+                self.note(if self.secrets_visible {
+                    "secrets visible on screen"
+                } else {
+                    "secrets masked"
+                });
+            }
+            KeyCode::Char('e') if self.screen == Screen::Logs => {
+                self.log_level = self.log_level.next();
                 self.clamp();
             }
             KeyCode::Char('R') => {
                 if self.screen == Screen::Secrets {
-                    self.confirm_rotate_all();
+                    self.run(Command::RotateAll);
                 } else if self.screen == Screen::Nodes {
                     self.run(Command::ProbeAllNodes);
                 } else {
                     self.refresh();
                 }
             }
-            KeyCode::Char('/') => {
+            KeyCode::Char('/') if self.screen.filterable() => {
                 self.overlay = Overlay::Composer {
-                    text: self.filter.clone(),
+                    input: InputField::new(self.filter.clone()),
                 }
             }
             KeyCode::Char(digit) if digit.is_ascii_digit() => {
@@ -905,7 +1597,6 @@ impl App {
             KeyCode::Enter => match self.screen {
                 Screen::Ports => {
                     if let Some(row) = self.selected_port() {
-                        let port = row.port;
                         let lines = vec![
                             format!("{} · {} · {}", row.node, row.tier, row.scheme),
                             format!(
@@ -922,17 +1613,36 @@ impl App {
                                     Some(false) => "fail",
                                 }
                             ),
-                            format!("backups  {}", row.backups.join("  ")),
-                            format!("engine port {} · {} tunnels", row.socks_port, row.tunnels),
+                            format!(
+                                "backups  {}",
+                                if row.backups.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    row.backups.join("  ")
+                                }
+                            ),
+                            format!(
+                                "engine port {} · {} tunnels{}",
+                                row.socks_port,
+                                row.tunnels,
+                                if row.pinned { " · pinned" } else { "" }
+                            ),
                         ];
-                        let _ = port;
-                        self.reveal(&row.node, lines);
+                        self.reveal(&format!("port {}", row.port), lines);
                     }
                 }
                 Screen::Nodes => self.run(Command::ProbeNode(self.selected)),
                 Screen::Settings => self.run(Command::EditSetting(self.selected)),
+                Screen::Lines | Screen::Secrets | Screen::Firewall | Screen::Check => {
+                    self.run(Command::Reveal)
+                }
                 _ => {}
             },
+            KeyCode::Char(' ') if self.screen == Screen::Settings => {
+                if let Some((_, Value::Bool(_))) = self.settings.get(self.selected) {
+                    self.run(Command::EditSetting(self.selected));
+                }
+            }
             KeyCode::Char('a') if self.screen == Screen::Ports => self.run(Command::AddPort),
             KeyCode::Char('m') if self.screen == Screen::Ports => {
                 if let Some(row) = self.selected_port() {
@@ -949,16 +1659,27 @@ impl App {
                     self.run(Command::PinPort(row.port));
                 }
             }
+            KeyCode::Char('r') if self.screen == Screen::Ports => {
+                if let Some(row) = self.selected_port() {
+                    self.run(Command::Rotate(row.port));
+                }
+            }
+            KeyCode::Char('l') if self.screen == Screen::Ports || self.screen == Screen::Check => {
+                self.run(Command::ProbePorts)
+            }
             KeyCode::Char('c') if self.screen == Screen::Ports || self.screen == Screen::Check => {
                 self.run(Command::ChainPorts)
             }
-            KeyCode::Char('l') if self.screen == Screen::Check => self.run(Command::ProbePorts),
+            KeyCode::Char('c') if self.screen == Screen::Firewall => self.run(Command::Reveal),
             KeyCode::Char('y') => self.run(Command::Reveal),
             KeyCode::Char('w') if self.screen == Screen::Lines => self.run(Command::SaveLines),
             KeyCode::Char('p') if self.screen == Screen::Nodes => {
                 self.run(Command::ProbeNode(self.selected))
             }
             KeyCode::Char('P') if self.screen == Screen::Nodes => self.run(Command::ProbeAllNodes),
+            KeyCode::Char('b') if self.screen == Screen::Nodes => {
+                self.run(Command::BindSelectedNode)
+            }
             KeyCode::Char('e') if self.screen == Screen::Nodes => {
                 self.run(Command::ToggleNode(self.selected))
             }
@@ -966,38 +1687,34 @@ impl App {
                 self.run(Command::RemoveNode(self.selected))
             }
             KeyCode::Char('i') if self.screen == Screen::Nodes => self.run(Command::Import),
-            KeyCode::Char('u') if self.screen == Screen::Nodes => self.run(Command::Reveal),
+            KeyCode::Char('u') if self.screen == Screen::Nodes => self.run(Command::AddUri),
             KeyCode::Char('r') if self.screen == Screen::Secrets => {
                 if let Some(row) = self.secrets.ports.get(self.selected) {
                     self.run(Command::Rotate(row.port));
                 }
             }
-            KeyCode::Char(' ') if self.screen == Screen::Live => self.paused = !self.paused,
+            KeyCode::Char(' ') if self.screen == Screen::Live => {
+                self.paused = !self.paused;
+            }
             KeyCode::Char('f') if self.screen == Screen::Logs => {
                 self.following = !self.following;
+                if self.following {
+                    self.selected = self.row_count().saturating_sub(1);
+                    self.clamp();
+                    self.refresh();
+                }
             }
             _ => {}
         }
     }
 
-    fn confirm_rotate_all(&mut self) {
-        self.overlay = Overlay::Modal {
-            title: "rotate every port".into(),
-            lines: vec!["clients keep working for the grace window".into()],
-            prompt: "type all".into(),
-            input: String::new(),
-            action: ModalAction::ConfirmRotateAll,
-        };
-    }
-
     fn open_palette(&mut self) {
         self.overlay = Overlay::Palette {
-            query: String::new(),
+            query: InputField::default(),
             index: 0,
         };
     }
 
-    /// True when the overlay consumed the key.
     fn overlay_key(&mut self, key: KeyEvent) -> Option<bool> {
         let overlay = std::mem::take(&mut self.overlay);
         match overlay {
@@ -1017,31 +1734,24 @@ impl App {
                 }
                 Some(true)
             }
-            Overlay::Composer { mut text } => {
+            Overlay::Composer { mut input } => {
                 match key.code {
-                    KeyCode::Esc => {
-                        self.overlay = Overlay::None;
-                    }
+                    KeyCode::Esc => self.overlay = Overlay::None,
                     KeyCode::Enter => {
-                        self.filter = text;
+                        self.filter = input.value;
                         self.selected = 0;
                         self.offset = 0;
                         self.overlay = Overlay::None;
                         self.clamp();
                     }
-                    KeyCode::Backspace => {
-                        text.pop();
-                        self.filter = text.clone();
-                        self.selected = 0;
-                        self.overlay = Overlay::Composer { text };
+                    _ => {
+                        if input.handle_key(key) {
+                            self.filter = input.value.clone();
+                            self.selected = 0;
+                            self.offset = 0;
+                        }
+                        self.overlay = Overlay::Composer { input };
                     }
-                    KeyCode::Char(character) => {
-                        text.push(character);
-                        self.filter = text.clone();
-                        self.selected = 0;
-                        self.overlay = Overlay::Composer { text };
-                    }
-                    _ => self.overlay = Overlay::Composer { text },
                 }
                 Some(true)
             }
@@ -1049,7 +1759,7 @@ impl App {
                 mut query,
                 mut index,
             } => {
-                let items = self.palette_items(&query);
+                let items = self.palette_items(query.text());
                 match key.code {
                     KeyCode::Esc => self.overlay = Overlay::None,
                     KeyCode::Enter => {
@@ -1069,19 +1779,93 @@ impl App {
                         index = index.saturating_sub(1);
                         self.overlay = Overlay::Palette { query, index };
                     }
-                    KeyCode::Backspace => {
-                        query.pop();
-                        self.overlay = Overlay::Palette { query, index: 0 };
+                    _ => {
+                        if query.handle_key(key) {
+                            index = 0;
+                        }
+                        self.overlay = Overlay::Palette { query, index };
                     }
-                    KeyCode::Char(character) => {
-                        query.push(character);
-                        self.overlay = Overlay::Palette { query, index: 0 };
-                    }
-                    _ => self.overlay = Overlay::Palette { query, index },
                 }
                 Some(true)
             }
-            Overlay::Modal {
+            Overlay::Picker { mut state, action } => {
+                match key.code {
+                    KeyCode::Esc => self.overlay = Overlay::None,
+                    KeyCode::Down => {
+                        let len = state.filtered().len();
+                        if len > 0 {
+                            state.index = (state.index + 1).min(len - 1);
+                        }
+                        self.overlay = Overlay::Picker { state, action };
+                    }
+                    KeyCode::Up => {
+                        state.index = state.index.saturating_sub(1);
+                        self.overlay = Overlay::Picker { state, action };
+                    }
+                    KeyCode::Enter => {
+                        let chosen = state.selected();
+                        let typed = state.query.text().trim().to_string();
+                        self.overlay = Overlay::None;
+                        self.apply_picker(action, chosen, typed);
+                    }
+                    _ => {
+                        if state.query.handle_key(key) {
+                            state.index = 0;
+                            state.clamp();
+                        }
+                        self.overlay = Overlay::Picker { state, action };
+                    }
+                }
+                Some(true)
+            }
+            Overlay::Confirm {
+                title,
+                lines,
+                required_word,
+                mut input,
+                action,
+            } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.overlay = Overlay::None;
+                        self.warn("cancelled");
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') if required_word.is_none() => {
+                        self.overlay = Overlay::None;
+                        self.warn("cancelled");
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('Y') if required_word.is_none() => {
+                        self.overlay = Overlay::None;
+                        self.execute_confirm(action);
+                    }
+                    KeyCode::Enter => {
+                        let ok = match &required_word {
+                            None => true,
+                            Some(word) => input.text().trim().eq_ignore_ascii_case(word),
+                        };
+                        self.overlay = Overlay::None;
+                        if ok {
+                            self.execute_confirm(action);
+                        } else {
+                            self.warn("cancelled");
+                        }
+                    }
+                    _ => {
+                        if required_word.is_some() {
+                            input.handle_key(key);
+                        }
+                        self.overlay = Overlay::Confirm {
+                            title,
+                            lines,
+                            required_word,
+                            input,
+                            action,
+                        };
+                    }
+                }
+                Some(true)
+            }
+            Overlay::Prompt {
                 title,
                 lines,
                 prompt,
@@ -1091,37 +1875,19 @@ impl App {
                 match key.code {
                     KeyCode::Esc => self.overlay = Overlay::None,
                     KeyCode::Enter => {
+                        let value = input.value;
                         self.overlay = Overlay::None;
-                        self.confirm(action, lines, input);
-                    }
-                    KeyCode::Backspace => {
-                        input.pop();
-                        self.overlay = Overlay::Modal {
-                            title,
-                            lines,
-                            prompt,
-                            input,
-                            action,
-                        };
-                    }
-                    KeyCode::Char(character) => {
-                        input.push(character);
-                        self.overlay = Overlay::Modal {
-                            title,
-                            lines,
-                            prompt,
-                            input,
-                            action,
-                        };
+                        self.execute_prompt(action, value);
                     }
                     _ => {
-                        self.overlay = Overlay::Modal {
+                        input.handle_key(key);
+                        self.overlay = Overlay::Prompt {
                             title,
                             lines,
                             prompt,
                             input,
                             action,
-                        }
+                        };
                     }
                 }
                 Some(true)
@@ -1129,98 +1895,120 @@ impl App {
         }
     }
 
-    fn confirm(&mut self, action: ModalAction, lines: Vec<String>, input: String) {
+    fn apply_picker(&mut self, action: PickerAction, chosen: Option<PickerOption>, typed: String) {
         match action {
-            ModalAction::RemovePort(port) => {
-                if input.trim() == port.to_string() {
-                    self.spawn(
-                        format!("remove {port}"),
-                        "slot.rm",
-                        json!({"port": port}),
-                        Duration::from_secs(30),
-                    );
-                } else {
-                    self.warn("cancelled");
-                }
-            }
-            ModalAction::MovePort(port) => {
-                let node = self.resolve_node(&input, &lines);
-                match node {
-                    Some(node) => {
-                        self.spawn(
-                            format!("move {port}"),
-                            "slot.swap",
-                            json!({"port": port, "node_id": node}),
-                            Duration::from_secs(60),
-                        );
-                    }
-                    None => self.warn("no such node"),
-                }
-            }
-            ModalAction::AddPort(port) => {
-                if port == 0 {
-                    return self.import_from(&input);
-                }
-                if port == 1 {
-                    return self.save_lines(&input);
-                }
-                if port == 2 {
-                    return;
-                }
-                let node = if input.trim().is_empty() {
-                    self.best_node()
-                } else {
-                    Some(input.trim().to_string())
-                };
-                match node {
-                    Some(node) => {
-                        self.spawn(
-                            format!("add {port}"),
-                            "slot.add",
-                            json!({"port": port, "node_id": node}),
-                            Duration::from_secs(120),
-                        );
-                    }
+            PickerAction::AddPort(port) => {
+                let target = chosen
+                    .map(|opt| opt.value)
+                    .or_else(|| (!typed.is_empty()).then_some(typed))
+                    .or_else(|| self.best_node());
+                match target {
+                    Some(node) => self.dispatch(
+                        format!("add {port}"),
+                        "slot.add",
+                        json!({"port": port, "node_id": node}),
+                        Duration::from_secs(120),
+                    ),
                     None => self.warn("no enabled node available"),
                 }
             }
-            ModalAction::ConfirmRotateAll => {
-                if input.trim().eq_ignore_ascii_case("all") {
-                    self.run(Command::RotateAll);
-                } else {
-                    self.warn("cancelled");
+            PickerAction::MovePort(port) => {
+                let (target, force) = match chosen {
+                    Some(opt) => (Some(opt.value), opt.force),
+                    None => ((!typed.is_empty()).then_some(typed), false),
+                };
+                match target {
+                    Some(node) => self.dispatch(
+                        format!("move {port}"),
+                        "slot.swap",
+                        json!({"port": port, "node_id": node, "force": force}),
+                        Duration::from_secs(60),
+                    ),
+                    None => self.warn("no such node"),
                 }
             }
         }
     }
 
-    fn resolve_node(&self, input: &str, lines: &[String]) -> Option<String> {
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
-            return None;
+    fn execute_confirm(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::RemovePort(port) => self.dispatch(
+                format!("remove {port}"),
+                "slot.rm",
+                json!({"port": port}),
+                Duration::from_secs(30),
+            ),
+            ConfirmAction::RemoveNode(id) => self.dispatch(
+                format!("remove {id}"),
+                "node.rm",
+                json!({"node_id": id}),
+                Duration::from_secs(60),
+            ),
+            ConfirmAction::RotateAll => self.dispatch(
+                "rotate all",
+                "cred.rotate",
+                json!({"all_ports": true}),
+                Duration::from_secs(60),
+            ),
+            ConfirmAction::RestartEngine => self.dispatch(
+                "restart engine",
+                "engine.restart",
+                json!({}),
+                Duration::from_secs(120),
+            ),
         }
-        if let Ok(index) = trimmed.parse::<usize>() {
-            if index >= 1 {
-                if let Some(line) = lines.get(index - 1) {
-                    if let Some(rest) = line.split_once(". ") {
-                        return Some(rest.1.to_string());
-                    }
+    }
+
+    fn execute_prompt(&mut self, action: PromptAction, raw: String) {
+        let trimmed = raw.trim();
+        match action {
+            PromptAction::Import => self.import_from(trimmed),
+            PromptAction::SaveLines => self.save_lines(trimmed),
+            PromptAction::EditSetting(key) => {
+                let existing = self
+                    .settings
+                    .iter()
+                    .find(|(k, _)| k == &key)
+                    .map(|(_, v)| v.clone());
+                let coerced = coerce_setting(existing.as_ref(), trimmed);
+                let mut map = serde_json::Map::new();
+                map.insert(key.clone(), coerced);
+                self.dispatch(
+                    format!("save {key}"),
+                    "settings.set",
+                    Value::Object(map),
+                    Duration::from_secs(15),
+                );
+            }
+            PromptAction::AddUri => {
+                if trimmed.is_empty() {
+                    self.warn("cancelled");
+                } else {
+                    self.dispatch(
+                        "add uri",
+                        "node.add",
+                        json!({"uri": trimmed}),
+                        Duration::from_secs(120),
+                    );
                 }
             }
         }
-        Some(trimmed.to_string())
     }
 
     fn import_from(&mut self, path: &str) {
+        if path.is_empty() {
+            self.warn("cancelled");
+            return;
+        }
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) => return self.fail(format!("{path}: {error}")),
         };
         let payload: Value = match serde_json::from_str(&text) {
             Ok(value) => value,
-            Err(error) => return self.fail(format!("{path} is not JSON: {error}")),
+            Err(_) => Value::String(text),
         };
-        self.spawn(
+        self.dispatch(
             "import",
             "node.import",
             json!({"payload": payload, "source": path}),
@@ -1229,7 +2017,7 @@ impl App {
     }
 
     fn save_lines(&mut self, path: &str) {
-        if path.trim().is_empty() {
+        if path.is_empty() {
             return;
         }
         let text = self.lines.join("\n") + "\n";
@@ -1245,8 +2033,8 @@ impl App {
     pub fn best_node(&self) -> Option<String> {
         self.nodes
             .iter()
-            .filter(|row| row.enabled && !row.assigned)
-            .max_by(|a, b| a.score.partial_cmp(&b.score).unwrap())
+            .filter(|row| row.enabled && !row.assigned && !row.quarantined)
+            .max_by(|a, b| a.score.total_cmp(&b.score))
             .map(|row| row.id.clone())
     }
 
@@ -1254,29 +2042,46 @@ impl App {
 
     pub fn palette_items(&self, query: &str) -> Vec<PaletteItem> {
         let mut items = Vec::new();
-        if let Some(row) = self.selected_port() {
-            items.push(PaletteItem {
-                label: format!("rotate secret for {}", row.port),
-                hint: format!("{} · {}", row.port, row.tier),
-                command: Command::Rotate(row.port),
-            });
-            if let Some(backup) = row.backups.first() {
+        if self.screen == Screen::Ports {
+            if let Some(row) = self.selected_port() {
                 items.push(PaletteItem {
-                    label: format!("move {} to {backup}", row.port),
-                    hint: backup.clone(),
-                    command: Command::MovePort(row.port),
+                    label: format!("rotate secret for {}", row.port),
+                    hint: format!("{} · {}", row.port, row.tier),
+                    command: Command::Rotate(row.port),
+                });
+                if let Some(backup) = row.backups.first() {
+                    items.push(PaletteItem {
+                        label: format!("move {} to {backup}", row.port),
+                        hint: backup.clone(),
+                        command: Command::MovePort(row.port),
+                    });
+                }
+                items.push(PaletteItem {
+                    label: format!("remove {}", row.port),
+                    hint: "unbind and forget its secret".into(),
+                    command: Command::RemovePort(row.port),
+                });
+                items.push(PaletteItem {
+                    label: format!("{} {}", if row.pinned { "unpin" } else { "pin" }, row.port),
+                    hint: "stop automatic promotion".into(),
+                    command: Command::PinPort(row.port),
                 });
             }
-            items.push(PaletteItem {
-                label: format!("remove {}", row.port),
-                hint: "unbind and forget its secret".into(),
-                command: Command::RemovePort(row.port),
-            });
-            items.push(PaletteItem {
-                label: format!("pin {}", row.port),
-                hint: "stop automatic promotion".into(),
-                command: Command::PinPort(row.port),
-            });
+        } else if self.screen == Screen::Nodes {
+            if let Some(node) = self.selected_node() {
+                if node.enabled && !node.assigned {
+                    items.push(PaletteItem {
+                        label: format!("bind {} to next free port", node.id),
+                        hint: format!("{} · {:.1}", node.tier, node.score),
+                        command: Command::BindSelectedNode,
+                    });
+                }
+                items.push(PaletteItem {
+                    label: format!("probe {}", node.id),
+                    hint: node.server.clone(),
+                    command: Command::ProbeNode(self.selected),
+                });
+            }
         }
         items.extend([
             PaletteItem {
@@ -1296,8 +2101,18 @@ impl App {
             },
             PaletteItem {
                 label: "add a port".into(),
-                hint: "bind the next free port".into(),
+                hint: "pick a node for the next free port".into(),
                 command: Command::AddPort,
+            },
+            PaletteItem {
+                label: "add a share link URI".into(),
+                hint: "vless / vmess / ss / hy2".into(),
+                command: Command::AddUri,
+            },
+            PaletteItem {
+                label: "import inventory file".into(),
+                hint: "JSON or share-link list".into(),
+                command: Command::Import,
             },
             PaletteItem {
                 label: "save the lines to a file".into(),
@@ -1306,7 +2121,7 @@ impl App {
             },
             PaletteItem {
                 label: "restart the engine".into(),
-                hint: "rebind 100 listeners, ~100ms".into(),
+                hint: "drain & rebind listeners".into(),
                 command: Command::RestartEngine,
             },
             PaletteItem {
@@ -1325,48 +2140,61 @@ impl App {
     }
 }
 
+#[derive(Clone)]
 pub struct PaletteItem {
     pub label: String,
     pub hint: String,
     pub command: Command,
 }
 
-impl Clone for PaletteItem {
-    fn clone(&self) -> Self {
-        PaletteItem {
-            label: self.label.clone(),
-            hint: self.hint.clone(),
-            command: self.command,
-        }
+fn format_setting_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_string(),
     }
 }
 
-fn read_logs() -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Ok(output) = std::process::Command::new("journalctl")
-        .args(["-u", "relayd", "-n", "60", "--no-pager", "-o", "cat"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if !line.trim().is_empty() {
-                lines.push(line.to_string());
+fn coerce_setting(existing: Option<&Value>, raw: &str) -> Value {
+    match existing {
+        Some(Value::Bool(_)) => {
+            let lower = raw.to_lowercase();
+            Value::Bool(matches!(lower.as_str(), "1" | "true" | "yes" | "on"))
+        }
+        Some(Value::Array(_)) => Value::Array(
+            raw.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| Value::String(item.to_string()))
+                .collect(),
+        ),
+        Some(Value::Number(num)) if num.is_i64() || num.is_u64() => raw
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(raw.to_string())),
+        Some(Value::Number(_)) => raw
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(raw.to_string())),
+        _ => {
+            if let Ok(int) = raw.parse::<i64>() {
+                Value::from(int)
+            } else if matches!(raw.to_lowercase().as_str(), "true" | "false") {
+                Value::Bool(raw.eq_ignore_ascii_case("true"))
+            } else {
+                Value::String(raw.to_string())
             }
         }
-        if lines.len() > 40 {
-            lines = lines.split_off(lines.len() - 40);
-        }
     }
-    if let Ok(text) = std::fs::read_to_string("/etc/relayd/engine.log") {
-        lines.push("-- engine.log --".into());
-        let tail: Vec<&str> = text.lines().rev().take(20).collect();
-        for line in tail.iter().rev() {
-            lines.push(line.to_string());
-        }
-    }
-    if lines.is_empty() {
-        lines.push("nothing logged yet".into());
-    }
-    lines
 }
 
 fn set_private(path: &str) -> std::io::Result<()> {
@@ -1405,7 +2233,9 @@ mod tests {
         for (index, screen) in Screen::ALL.iter().enumerate() {
             press(&mut app, KeyCode::Char(char::from(b'1' + index as u8)));
             assert_eq!(app.screen, *screen);
-            assert_eq!(app.selected, 0);
+            if *screen != Screen::Logs {
+                assert_eq!(app.selected, 0);
+            }
         }
     }
 
@@ -1477,24 +2307,103 @@ mod tests {
     }
 
     #[test]
-    fn the_palette_filters_actions_and_runs_the_first() {
+    fn sorting_ports_preserves_selected_port() {
         let mut app = app();
-        press(&mut app, KeyCode::Char('p'));
-        // 'p' is pin on ports; put the palette back in front of the check.
+        // Select port 4013 (lowest latency: 196ms)
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected_port().unwrap().port, 4013);
+        // Sort by latency -> 4013 moves to row 0 and stays selected!
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.port_sort, PortSort::Latency);
+        assert_eq!(app.selected_port().unwrap().port, 4013);
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn nodes_tier_filter_and_sort_work() {
+        let mut app = app();
+        app.switch(Screen::Nodes);
+        assert_eq!(app.row_count(), 6);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.tier_filter, Some("premium"));
+        assert_eq!(app.row_count(), 3);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.tier_filter, None);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn settings_screen_opens_typed_prompt_and_toggles_bools() {
+        let mut app = app();
+        app.switch(Screen::Settings);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            app.overlay,
+            Overlay::Prompt {
+                action: PromptAction::EditSetting(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn lines_mask_secrets_by_default_and_copy_plaintext() {
+        let mut app = app();
+        app.switch(Screen::Lines);
+        assert!(!app.secrets_visible);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.take_clipboard().unwrap().contains(":4002:relayd:"));
         app.overlay = Overlay::None;
+        press(&mut app, KeyCode::Char('v'));
+        assert!(app.secrets_visible);
+    }
+
+    #[test]
+    fn firewall_and_check_reveal_details() {
+        let mut app = app();
+        app.switch(Screen::Firewall);
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.take_clipboard().unwrap().contains("ufw"));
+        app.overlay = Overlay::None;
+
+        app.switch(Screen::Check);
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Enter);
+        match &app.overlay {
+            Overlay::Reveal { body, .. } => {
+                assert!(body.iter().any(|l| l.contains("connection refused")));
+            }
+            other => panic!("expected check detail reveal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_palette_filters_actions_and_confirms_rotate_all() {
+        let mut app = app();
         app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert!(matches!(app.overlay, Overlay::Palette { .. }));
         typed(&mut app, "rotate every");
         let items = app.palette_items("rotate every");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].command, Command::RotateAll);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            app.overlay,
+            Overlay::Confirm {
+                action: ConfirmAction::RotateAll,
+                ..
+            }
+        ));
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.overlay, Overlay::None));
     }
 
     #[test]
     fn palette_offers_row_actions_for_the_selection() {
-        let mut app = app();
+        let app = app();
         let labels: Vec<String> = app
             .palette_items("")
             .into_iter()
@@ -1511,7 +2420,7 @@ mod tests {
     fn removing_a_port_requires_the_port_number() {
         let mut app = app();
         app.run(Command::RemovePort(4001));
-        assert!(matches!(app.overlay, Overlay::Modal { .. }));
+        assert!(matches!(app.overlay, Overlay::Confirm { .. }));
         typed(&mut app, "4002");
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.overlay, Overlay::None));
@@ -1524,30 +2433,48 @@ mod tests {
         typed(&mut app, "4001");
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.overlay, Overlay::None));
-        // Offline, so the spawn is a no-op and the toast stays empty.
         assert!(app.pending.is_none());
     }
 
     #[test]
-    fn moving_a_port_offers_its_backups() {
+    fn moving_a_port_opens_interactive_picker_with_backups() {
         let mut app = app();
         app.run(Command::MovePort(4001));
         match &app.overlay {
-            Overlay::Modal { lines, .. } => {
-                assert!(lines[0].contains("1. vl-85-122-114-42"));
+            Overlay::Picker { state, .. } => {
+                assert_eq!(state.options[0].value, "vl-85-122-114-42");
+                assert!(!state.options[0].force);
             }
-            other => panic!("expected a modal, got {other:?}"),
+            other => panic!("expected picker, got {other:?}"),
         }
     }
 
     #[test]
-    fn adding_a_port_picks_the_next_free_one() {
+    fn adding_a_port_opens_picker_for_next_free_port() {
         let mut app = app();
         press(&mut app, KeyCode::Char('a'));
         match &app.overlay {
-            Overlay::Modal { title, .. } => assert_eq!(title, "add 4003"),
-            other => panic!("expected a modal, got {other:?}"),
+            Overlay::Picker { state, action } => {
+                assert_eq!(state.title, "add port 4003");
+                assert_eq!(*action, PickerAction::AddPort(4003));
+                assert!(!state.options.is_empty());
+            }
+            other => panic!("expected picker, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn removing_a_node_asks_for_confirmation() {
+        let mut app = app();
+        app.switch(Screen::Nodes);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(
+            app.overlay,
+            Overlay::Confirm {
+                action: ConfirmAction::RemoveNode(_),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1585,5 +2512,22 @@ mod tests {
         app.filter = "4013".into();
         assert_eq!(app.row_count(), 1);
         assert_eq!(app.selected_port().unwrap().port, 4013);
+    }
+
+    #[test]
+    fn coerce_setting_preserves_types() {
+        assert_eq!(coerce_setting(Some(&json!(true)), "false"), json!(false));
+        assert_eq!(coerce_setting(Some(&json!(60)), "30"), json!(30));
+        assert_eq!(
+            coerce_setting(Some(&json!(["1.2.3.4"])), "1.1.1.1, 2.2.2.2"),
+            json!(["1.1.1.1", "2.2.2.2"])
+        );
+    }
+
+    #[test]
+    fn best_node_handles_nan_scores_without_panicking() {
+        let mut app = app();
+        app.nodes[0].score = f64::NAN;
+        assert!(app.best_node().is_some());
     }
 }

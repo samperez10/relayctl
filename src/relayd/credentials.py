@@ -12,6 +12,7 @@ client survives long enough for its line to be replaced.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import hmac
 import json
 import os
@@ -97,6 +98,7 @@ class CredentialStore:
     secrets: dict = field(default_factory=dict)
     legacy_password: str = ""
     legacy_until: float = 0.0
+    legacy_adopted_hash: str = ""
     updated_at: float = 0.0
     _mutex: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _depth: int = field(default=0, repr=False)
@@ -129,6 +131,7 @@ class CredentialStore:
         self.secrets = entries
         self.legacy_password = str(legacy.get("password") or "")
         self.legacy_until = float(legacy.get("until") or 0.0)
+        self.legacy_adopted_hash = str(legacy.get("adopted_hash") or "")
         self.updated_at = float(payload.get("updated_at") or 0.0)
         return self
 
@@ -143,7 +146,11 @@ class CredentialStore:
                     str(port): secret.to_dict()
                     for port, secret in sorted(self.secrets.items())
                 },
-                "legacy": {"password": self.legacy_password, "until": self.legacy_until},
+                "legacy": {
+                    "password": self.legacy_password,
+                    "until": self.legacy_until,
+                    "adopted_hash": self.legacy_adopted_hash,
+                },
             }
             write_atomic(self.path, json.dumps(payload, indent=1) + "\n")
         return self
@@ -289,13 +296,22 @@ class CredentialStore:
         return password
 
     def adopt_legacy(self, password, *, grace=DEFAULT_GRACE, now=None):
-        """Accept the old shared password briefly while lines are replaced."""
+        """Accept the old shared password once for ``grace`` seconds.
+
+        Re-running with the same legacy password (e.g. after a daemon restart
+        while ``RELAYD_LEGACY_PASSWORD`` is still in ``relayd.env``) is a no-op
+        so an expired migration window is never extended indefinitely.
+        """
         now = time.time() if now is None else now
         if not password:
-            return self
+            return False
+        digest = hashlib.sha256(str(password).encode()).hexdigest()
+        if self.legacy_adopted_hash == digest:
+            return False
         self.legacy_password = str(password)
         self.legacy_until = now + max(0, int(grace))
-        return self
+        self.legacy_adopted_hash = digest
+        return True
 
     def retire(self, ports):
         """Drop secrets for ports that no longer exist."""

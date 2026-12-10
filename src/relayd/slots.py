@@ -101,10 +101,23 @@ class SlotTable:
 
     # -- scoring ------------------------------------------------------------
 
-    def score(self, node, *, bind_ip=None):
+    def peer_networks(self, *, bind_ip=None):
+        """Count how many assigned slots share each /16 (or /48) on ``bind_ip``."""
+        target = bind_ip or self.settings.bind_ip
+        counts = {}
+        by_node = {}
+        for slot in self.state.slots:
+            if slot.bind_ip != target:
+                continue
+            net = _network(self.registry.get(slot.node_id).server)
+            counts[net] = counts.get(net, 0) + 1
+            by_node[slot.node_id] = net
+        return counts, by_node
+
+    def score(self, node, *, bind_ip=None, _peers=None, _now=None):
         """Higher is better. Quarantined nodes are excluded by ``rank``."""
         health = self.stats.health(node.fingerprint)
-        now = time.time()
+        now = time.time() if _now is None else _now
         if health.quarantined(now):
             return -1000.0
         if health.latency_ms is None:
@@ -114,19 +127,29 @@ class SlotTable:
             value += 5.0
         if health.last_ok is not None and now - health.last_ok > 900:
             value -= 20.0
+        if health.chain_ok is False:
+            value -= 40.0
         address = _network(node.server)
-        peers = {
-            _network(self.registry.get(slot.node_id).server)
-            for slot in self.state.slots
-            if slot.node_id != node.id and slot.bind_ip == (bind_ip or self.settings.bind_ip)
-        }
-        if address in peers:
-            value -= 25.0
+        if _peers is not None:
+            counts, by_node = _peers
+            own = 1 if by_node.get(node.id) == address else 0
+            if counts.get(address, 0) > own:
+                value -= 25.0
+        else:
+            target = bind_ip or self.settings.bind_ip
+            peers = {
+                _network(self.registry.get(slot.node_id).server)
+                for slot in self.state.slots
+                if slot.node_id != node.id and slot.bind_ip == target
+            }
+            if address in peers:
+                value -= 25.0
         return value
 
     def rank(self, *, tier=None, exclude=(), bind_ip=None, limit=None):
         skipped = set(exclude)
         now = time.time()
+        peers = self.peer_networks(bind_ip=bind_ip)
         candidates = []
         for node in self.registry.nodes():
             if not node.enabled or node.id in skipped:
@@ -136,9 +159,11 @@ class SlotTable:
             if self.stats.health(node.fingerprint).quarantined(now):
                 continue
             candidates.append(node)
-        candidates.sort(
-            key=lambda node: (-self.score(node, bind_ip=bind_ip), node.label.lower())
-        )
+        scores = {
+            node.id: self.score(node, bind_ip=bind_ip, _peers=peers, _now=now)
+            for node in candidates
+        }
+        candidates.sort(key=lambda node: (-scores[node.id], node.label.lower()))
         return candidates if limit is None else candidates[:limit]
 
     # -- writing ------------------------------------------------------------

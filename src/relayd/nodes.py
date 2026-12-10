@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from functools import lru_cache
 import hashlib
 import ipaddress
 import json
@@ -80,6 +81,8 @@ class Params:
     cipher: str = ""
     alter_id: int = 0
     insecure: bool = False
+    obfs: str = ""
+    obfs_password: str = ""
     label: str = ""
 
 
@@ -155,10 +158,8 @@ def _require_uuid(value, where):
     return value
 
 
-def parse_uri(uri):
-    """Parse one share link into :class:`Params`."""
-    if not isinstance(uri, str) or not uri.strip():
-        raise NodeError("empty link")
+@lru_cache(maxsize=2048)
+def _parse_uri_cached(uri: str) -> Params:
     scheme, rest = _split(uri)
     if scheme == "vless":
         return _parse_vless(rest)
@@ -167,6 +168,13 @@ def parse_uri(uri):
     if scheme == "ss":
         return _parse_ss(rest)
     return _parse_hysteria2(rest)
+
+
+def parse_uri(uri):
+    """Parse one share link into :class:`Params`."""
+    if not isinstance(uri, str) or not uri.strip():
+        raise NodeError("empty link")
+    return _parse_uri_cached(uri)
 
 
 def _parse_vless(rest):
@@ -182,8 +190,6 @@ def _parse_vless(rest):
         raise NodeError("xhttp transport needs the xray engine, not sing-box")
     if transport not in ("tcp", "ws", "grpc", "httpupgrade"):
         raise NodeError(f"vless: unsupported transport {transport!r}")
-    if transport == "httpupgrade":
-        raise NodeError("httpupgrade transport is not supported yet")
 
     security = _one(query, "security", "none").lower()
     if security not in ("none", "tls", "reality"):
@@ -232,6 +238,11 @@ def _parse_vmess(rest):
         transport = _one(query, "type", _one(query, "net", "tcp")).lower()
         tls = _one(query, "security", _one(query, "tls", "none")).lower()
         security = "tls" if tls in ("tls", "reality") else "none"
+        norm_transport = (
+            "ws"
+            if transport in ("ws", "websocket")
+            else transport if transport in ("grpc", "httpupgrade") else "tcp"
+        )
         return Params(
             scheme="vmess",
             server=server,
@@ -240,8 +251,9 @@ def _parse_vmess(rest):
             sni=_one(query, "sni") or _one(query, "host"),
             host=_one(query, "host"),
             path=unquote(_one(query, "path")),
+            service_name=unquote(_one(query, "serviceName")),
             security=security,
-            transport="ws" if transport in ("ws", "websocket") else "tcp",
+            transport=norm_transport,
             cipher=_one(query, "scy", "auto"),
             alter_id=int(_one(query, "aid", "0") or 0),
             label=label,
@@ -268,6 +280,11 @@ def _parse_vmess(rest):
         if value
     }
     host = str(data.get("host") or headers.get("host") or "")
+    norm_transport = (
+        "ws"
+        if transport in ("ws", "websocket")
+        else transport if transport in ("grpc", "httpupgrade") else "tcp"
+    )
     return Params(
         scheme="vmess",
         server=server,
@@ -276,8 +293,9 @@ def _parse_vmess(rest):
         sni=str(data.get("sni") or ""),
         host=host,
         path=str(data.get("path") or ""),
+        service_name=str(data.get("serviceName") or data.get("path") or ""),
         security="tls" if tls in ("tls", "reality") else "none",
-        transport="ws" if transport in ("ws", "websocket") else "tcp",
+        transport=norm_transport,
         cipher=str(data.get("scy") or "auto"),
         alter_id=int(data.get("aid") or 0),
         label=str(data.get("ps") or label),
@@ -343,6 +361,8 @@ def _parse_hysteria2(rest):
         raise NodeError("hysteria2: link has no password")
     server, port = _host_port(host_part, "hysteria2")
     insecure = _one(query, "insecure").lower() in ("1", "true", "yes")
+    obfs = _one(query, "obfs").lower()
+    obfs_password = unquote(_one(query, "obfs-password"))
     return Params(
         scheme="hysteria2",
         server=server,
@@ -350,6 +370,8 @@ def _parse_hysteria2(rest):
         password=unquote(password),
         sni=_one(query, "sni") or _one(query, "peer"),
         insecure=insecure,
+        obfs=obfs,
+        obfs_password=obfs_password,
         label=label,
     )
 
@@ -600,6 +622,7 @@ class Registry:
         self.version = REGISTRY_VERSION
         self.updated_at = 0.0
         self._nodes = {}
+        self._by_fp = {}
 
     # -- loading ------------------------------------------------------------
 
@@ -607,6 +630,7 @@ class Registry:
         payload = read_json(self.path, None)
         if payload is None:
             self._nodes = {}
+            self._by_fp = {}
             return self
         if isinstance(payload, dict) and isinstance(payload.get("nodes"), list):
             entries = payload["nodes"]
@@ -617,18 +641,19 @@ class Registry:
             raise StateError(
                 f"{self.path} is not a node registry; expected an object with a nodes list"
             )
-        nodes, seen = {}, set()
+        nodes, by_fp = {}, {}
         for entry in entries:
             if not isinstance(entry, dict):
                 raise StateError(f"{self.path} contains a non-object entry")
             node = Node.from_dict(entry)
             if node.id in nodes:
                 raise StateError(f"{self.path} contains two nodes with id {node.id!r}")
-            if node.fingerprint in seen:
+            if node.fingerprint in by_fp:
                 continue  # a duplicate entry cannot make the inventory inconsistent
-            seen.add(node.fingerprint)
+            by_fp[node.fingerprint] = node
             nodes[node.id] = node
         self._nodes = nodes
+        self._by_fp = by_fp
         return self
 
     def save(self):
@@ -656,10 +681,7 @@ class Registry:
             raise UnknownNode(f"no node with id {node_id!r}") from None
 
     def by_fingerprint(self, value):
-        for node in self._nodes.values():
-            if node.fingerprint == value:
-                return node
-        return None
+        return self._by_fp.get(value)
 
     def assigned(self, node_id):
         return node_id in self._nodes
@@ -683,17 +705,20 @@ class Registry:
         if not enabled:
             node = replace(node, enabled=False)
         self._nodes[node.id] = node
+        self._by_fp[node.fingerprint] = node
         return node, True
 
     def set_enabled(self, node_id, enabled):
         node = self.get(node_id)
         updated = replace(node, enabled=bool(enabled))
         self._nodes[node_id] = updated
+        self._by_fp[updated.fingerprint] = updated
         return updated
 
     def remove(self, node_id):
         node = self.get(node_id)
         del self._nodes[node_id]
+        self._by_fp.pop(node.fingerprint, None)
         return node
 
     def prune(self, *, disabled_only=False, older_than=None, now=None):
@@ -704,7 +729,9 @@ class Registry:
                 continue
             if older_than is not None and now - node.added_at < older_than:
                 continue
-            gone.append(self._nodes.pop(node_id))
+            removed = self._nodes.pop(node_id)
+            self._by_fp.pop(removed.fingerprint, None)
+            gone.append(removed)
         return gone
 
     # -- imports ------------------------------------------------------------

@@ -1,22 +1,22 @@
+ relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m
+ 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
+────────────────────────────────────────────────────────────────────────────────────────────────────
 
+              ┌ keys ───────────────────────────────────────────────────────────────┐
+              │  1-9 / ← → / tab     switch screen                                  │
+              │  j k ↑ ↓ / PgUp Dn   move selection / page                          │
+              │  g G / Home End      first / last row                               │
+              │  /                   filter current screen                          │
+              │  s / t / e           sort table / node tier / log level             │
+              │  ctrl-p              open command palette                           │
+              │  enter               open detail / edit / toggle bool               │
+              │  a m d p r           ports: add, move, rm, pin, rotate              │
+              │  l / c               liveness / full path / copy rule               │
+              │  p P b e x i u       nodes: probe, all, bind, toggle, rm, imp, uri  │
+              │  r R                 secrets: rotate one, rotate all                │
+              │  v y w               lines: mask/show, copy (OSC 52), save          │
+              │  ctrl-r              refresh                                        │
+              │  q / ctrl-c          quit                                           │
+              └─────────────────────────────────────────────────────────────────────┘
 
-
-                     ┌ keys ──────────────────────────────────────────────────┐
-                     │  1-9 tab         switch screen                         │
-                     │  j k ↑ ↓         move                                  │
-                     │  g G             first, last                           │
-                     │  ctrl-d ctrl-u   page                                  │
-                     │  /               filter this screen                    │
-                     │  ctrl-p          palette of actions                    │
-                     │  enter           open the selected row                 │
-                     │  a m d p         ports: add, move, remove, pin         │
-                     │  c               check the full public path            │
-                     │  p P e x i       nodes: probe, all, toggle, remove, imp│
-                     │  r R             secrets: rotate one, rotate all       │
-                     │  y w             show a row, save the lines            │
-                     │  ctrl-r          refresh                               │
-                     │  q               quit                                  │
-                     └────────────────────────────────────────────────────────┘
-
-
-
+  ⏎ open  a add  m move  d rm  p pin  r rot  s sort  c path  y copy   ? help  ctrl-p palette  q quit

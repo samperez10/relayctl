@@ -1,7 +1,7 @@
 //! Pure formatting: every decision about what a cell says. No terminal, so all
 //! of it is unit-tested, and the drawn frame stays a thin paint step.
 
-use crate::model::{PortRow, Status};
+use crate::model::PortRow;
 
 /// Width available to the table body: the marker gutter plus column padding.
 pub const MARKER: usize = 2;
@@ -295,80 +295,80 @@ pub fn node_value(row: &crate::model::NodeRow, field: NodeField) -> String {
     }
 }
 
-/// Header line: required parts first, optional parts dropped rather than cut.
-pub fn status_line(status: &Status, width: usize, ascii: bool) -> String {
-    let version = if status.version.is_empty() {
-        env!("CARGO_PKG_VERSION")
-    } else {
-        &status.version
-    };
-    let required = vec![
-        format!("relayd {version} by xnote12"),
-        format!("{} ports", status.slots),
-        format!("{} nodes", status.nodes),
-        format!(
-            "engine {}",
-            if status.engine.running { "up" } else { "down" }
-        ),
-    ];
-    let mut optional = vec![format!("{} tunnels", status.front.tunnels)];
-    if status.rejected > 0 {
-        optional.push(format!("{} refused", status.rejected));
+/// Mask the password portion of a `host:port:user:secret` proxy line.
+pub fn mask_line(line: &str, ascii: bool) -> String {
+    let mut parts = line.splitn(4, ':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(host), Some(port), Some(user), Some(secret)) if !secret.is_empty() => {
+            let mask = if ascii {
+                "********"
+            } else {
+                "••••••••"
+            };
+            format!("{host}:{port}:{user}:{mask}")
+        }
+        _ => line.to_string(),
     }
-    if !status.username.is_empty() {
-        optional.push(format!("user {}", status.username));
-    }
-    let join = |parts: &Vec<String>| parts.join(if ascii { " | " } else { " · " });
-    let mut text = join(&{
-        let mut all = required.clone();
-        all.extend(optional.iter().cloned());
-        all
-    });
-    while text.chars().count() > width && !optional.is_empty() {
-        optional.pop();
-        let mut all = required.clone();
-        all.extend(optional.iter().cloned());
-        text = join(&all);
-    }
-    fit(&text, width, ascii)
 }
 
-/// Visible `(start, end)` for a selection inside a viewport of `height` rows.
-pub fn window(total: usize, selected: usize, height: usize) -> (usize, usize) {
-    if height == 0 || total == 0 {
-        return (0, 0);
+/// Human-readable hint for each daemon setting.
+pub fn setting_doc(key: &str) -> &'static str {
+    match key {
+        "probe_interval" => "seconds between background liveness rounds",
+        "chain_interval" => "seconds between full public-path checks",
+        "timeout" => "per-probe network timeout (seconds)",
+        "global_cap" => "max concurrent tunnels across all ports",
+        "per_slot_cap" => "max concurrent tunnels per port",
+        "drain_grace" => "seconds to drain active tunnels on reload",
+        "failures" => "consecutive probe failures before quarantine",
+        "cooldown" => "quarantine duration in seconds",
+        "auth_grace" => "seconds an old secret stays valid after rotation",
+        "auto_swap" => "auto-promote quarantined slots (space/enter toggles)",
+        "max_outbounds" => "max enabled nodes loaded into sing-box",
+        "inbound_pool_size" => "pre-allocated sing-box SOCKS slots (8-100)",
+        "standby_probes_per_round" => "standby backups refreshed per probe round",
+        "max_swaps_per_hour" => "max automatic swaps per port per hour",
+        "api_port" => "sing-box Clash API port [restart required]",
+        "bind_ip" => "public listener bind address [restart required]",
+        "public_host" => "public IP/host used in exported proxy lines",
+        "allow_from" => "allowed client egress IPs (comma-separated)",
+        "probe_url" => "liveness target URL",
+        "canary_url" => "direct droplet-network outage canary URL",
+        "chain_url" => "full public-path target URL",
+        "chain_markers" => "required substrings in chain page (comma-separated)",
+        "chain_blockers" => "challenge/block substrings in chain page",
+        _ => "",
     }
-    let selected = selected.min(total - 1);
-    let start = if selected < height {
-        0
-    } else {
-        selected + 1 - height
-    };
-    (start, (start + height).min(total))
+}
+
+/// Minimal standard Base64 encoder for OSC 52 clipboard escape sequences.
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn status() -> Status {
-        Status {
-            version: "0.2.0".into(),
-            slots: 25,
-            nodes: 112,
-            engine: crate::model::Engine {
-                running: true,
-                ..Default::default()
-            },
-            front: crate::model::Front {
-                tunnels: 3,
-                ..Default::default()
-            },
-            username: "relayd".into(),
-            rejected: 2,
-            ..Default::default()
-        }
-    }
 
     #[test]
     fn fit_marks_the_cut() {
@@ -451,28 +451,22 @@ mod tests {
     }
 
     #[test]
-    fn status_line_never_cuts_a_word() {
-        let wide = status_line(&status(), 200, false);
-        assert!(wide.contains("user relayd"));
-        let narrow = status_line(&status(), 60, false);
-        assert!(!narrow.contains("user relayd"));
-        assert!(!narrow.contains("refused"));
-        assert!(narrow.contains("relayd 0.2.0 by xnote12"));
+    fn mask_line_hides_only_the_secret() {
+        assert_eq!(
+            mask_line("1.2.3.4:4001:relayd:S3cretValue", false),
+            "1.2.3.4:4001:relayd:••••••••"
+        );
+        assert_eq!(
+            mask_line("1.2.3.4:4001:relayd:S3cretValue", true),
+            "1.2.3.4:4001:relayd:********"
+        );
     }
 
     #[test]
-    fn status_line_reports_the_daemons_version() {
-        let mut stale = status();
-        stale.version = "0.1.0".into();
-        assert!(status_line(&stale, 200, false).contains("relayd 0.1.0"));
-    }
-
-    #[test]
-    fn window_follows_the_selection() {
-        assert_eq!(window(0, 0, 5), (0, 0));
-        assert_eq!(window(10, 0, 5), (0, 5));
-        assert_eq!(window(10, 7, 5), (3, 8));
-        assert_eq!(window(10, 99, 5), (5, 10));
+    fn base64_encodes_osc52_payloads() {
+        assert_eq!(base64_encode(b"relayd"), "cmVsYXlk");
+        assert_eq!(base64_encode(b"a"), "YQ==");
+        assert_eq!(base64_encode(b"ab"), "YWI=");
     }
 
     #[test]
