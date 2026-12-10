@@ -20,3 +20,6 @@ seeds/*.json
 
 # The release binary is downloaded into the upload, never committed.
 tui/bin/
+
+# Release metadata for one tag; fetched next to the binary.
+deploy/tui.sha256
