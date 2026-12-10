@@ -104,6 +104,46 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("SwapTotal", self.text)
 
 
+class CredentialPromptTests(unittest.TestCase):
+    def setUp(self):
+        self.text = INSTALL.read_text()
+
+    def test_it_asks_for_a_username_and_a_password(self):
+        self.assertIn("proxy username", self.text)
+        self.assertIn("[Enter keeps the current one]", self.text)
+        self.assertIn("[Enter generates one]", self.text)
+
+    def test_the_password_is_read_without_echo(self):
+        self.assertIn("read -rs", self.text)
+
+    def test_it_only_asks_with_a_terminal_and_without_yes(self):
+        self.assertIn('[ "$YES" = 0 ] && [ -t 0 ]', self.text)
+        self.assertIn("--yes|-y)", self.text)
+
+    def test_the_default_username_is_relayd(self):
+        self.assertIn("${RELAYD_USER:-${EXISTING_USER:-relayd}}", self.text)
+        self.assertNotIn('"keycash"', self.text)
+
+    def test_the_example_env_file_is_gone(self):
+        self.assertFalse((ROOT / "deploy" / "relayd.env.example").exists())
+        self.assertNotIn("relayd.env.example", RUNBOOK.read_text())
+
+    def test_validation_rejects_colons_and_spaces(self):
+        script = (
+            "source <(sed -n '/^credential_ok()/,/^}/p' install.sh); "
+            "credential_ok relayd || exit 1; "
+            "credential_ok 'p@ss-1' || exit 1; "
+            "credential_ok 'a:b' && exit 2; "
+            "credential_ok 'a b' && exit 3; "
+            "credential_ok '' && exit 4; "
+            "exit 0"
+        )
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=ROOT, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class RunbookTests(unittest.TestCase):
     def test_runbook_describes_the_installer_that_exists(self):
         text = RUNBOOK.read_text()

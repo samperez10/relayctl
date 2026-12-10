@@ -21,6 +21,7 @@
 #   --keep-legacy        leave keycash-forwarder running (ports will clash)
 #   --no-bootstrap       install and start only
 #   --apply-firewall     run the ufw rules instead of printing them
+#   --yes, -y            never prompt; take the env file or generate
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,6 +46,7 @@ WANT_SWAP=1
 KEEP_LEGACY=0
 NO_BOOTSTRAP=0
 APPLY_FIREWALL=0
+YES=0
 
 BOLD=""; DIM=""; OFF=""
 if [ -t 1 ]; then BOLD="$(printf '\033[1m')"; DIM="$(printf '\033[2m')"; OFF="$(printf '\033[0m')"; fi
@@ -67,6 +69,7 @@ while [ $# -gt 0 ]; do
     --keep-legacy) KEEP_LEGACY=1; shift ;;
     --no-bootstrap) NO_BOOTSTRAP=1; shift ;;
     --apply-firewall) APPLY_FIREWALL=1; shift ;;
+    --yes|-y) YES=1; shift ;;
     -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -130,6 +133,34 @@ print(" ".join(f"{name}:{count}" for name, count in found))
 PY
 }
 
+credential_ok() {
+  # The exported line is host:port:user:pass, so ':' and whitespace are fatal.
+  case "$1" in
+    ""|*:*|*[[:space:]]*) return 1 ;;
+  esac
+  return 0
+}
+
+ask_label() {
+  # ask_label PROMPT DEFAULT -> REPLY (empty input keeps the default)
+  if [ -n "$2" ]; then
+    printf '   %s [%s]: ' "$1" "$2"
+  else
+    printf '   %s: ' "$1"
+  fi
+  REPLY=""
+  IFS= read -r REPLY || true
+  [ -n "$REPLY" ] || REPLY="$2"
+}
+
+ask_secret() {
+  # ask_secret PROMPT -> REPLY, nothing echoed
+  printf '   %s: ' "$1"
+  REPLY=""
+  IFS= read -rs REPLY || true
+  printf '\n'
+}
+
 read_password() {
   [ -f "$ENV_FILE" ] && sed -n 's/^RELAYD_PASSWORD=//p' "$ENV_FILE" | head -1
 }
@@ -187,6 +218,17 @@ if [ -z "$PUBLIC_HOST" ]; then
   fi
 else
   note "public ip: $PUBLIC_HOST (given)"
+fi
+
+EXISTING_USER=""
+if [ -f "$ENV_FILE" ]; then
+  EXISTING_USER="$(sed -n 's/^RELAYD_USER=//p' "$ENV_FILE" | head -1)"
+fi
+note "credentials: ${RELAYD_USER:-${EXISTING_USER:-relayd}} (${EXISTING_USER:+existing}${EXISTING_USER:-new} account)"
+if [ "$YES" = 0 ] && [ -t 0 ]; then
+  note "             will prompt for username and password"
+else
+  note "             no prompts (not a tty or --yes)"
 fi
 
 if [ -n "$ALLOW_FROM" ]; then
@@ -338,22 +380,54 @@ note "installed /usr/local/bin/relayctl"
 # --------------------------------------------------------------------------- #
 
 say "credentials"
-if [ -z "$PASSWORD" ]; then
-  PASSWORD="$(read_password)"
+[ -z "$PASSWORD" ] && PASSWORD="$(read_password)"
+DEFAULT_USER="${RELAYD_USER:-${EXISTING_USER:-relayd}}"
+USER_NAME="$DEFAULT_USER"
+
+INTERACTIVE=0
+if [ "$YES" = 0 ] && [ -t 0 ]; then INTERACTIVE=1; fi
+
+if [ "$INTERACTIVE" = 1 ]; then
+  while true; do
+    ask_label "proxy username" "$DEFAULT_USER"
+    if credential_ok "$REPLY"; then
+      USER_NAME="$REPLY"
+      break
+    fi
+    warn "no spaces and no ':' in the username"
+  done
+  if [ -n "$PASSWORD" ]; then
+    ask_secret "proxy password [Enter keeps the current one]"
+  else
+    ask_secret "proxy password [Enter generates one]"
+  fi
+  [ -n "$REPLY" ] && PASSWORD="$REPLY"
 fi
+
 if [ -z "$PASSWORD" ]; then
   PASSWORD="$("$PYTHON" -c 'import secrets; print(secrets.token_urlsafe(24))')"
-  note "generated a new proxy password"
-else
-  note "kept the existing proxy password"
+  note "generated a 24-character password"
 fi
+
+if ! credential_ok "$PASSWORD"; then
+  if [ "$INTERACTIVE" = 0 ]; then
+    die "the configured password contains a space or ':', which would corrupt every exported line"
+  fi
+  while ! credential_ok "$PASSWORD"; do
+    warn "no spaces and no ':' in the password"
+    ask_secret "proxy password"
+    [ -n "$REPLY" ] && PASSWORD="$REPLY"
+  done
+fi
+
 umask 077
 {
-  printf 'RELAYD_USER=%s\n' "${RELAYD_USER:-keycash}"
+  printf 'RELAYD_USER=%s\n' "$USER_NAME"
   printf 'RELAYD_PASSWORD=%s\n' "$PASSWORD"
   printf 'RELAYD_BINARY=%s\n' "$SINGBOX"
 } > "$ENV_FILE"
 chmod 0600 "$ENV_FILE"
+note "wrote $ENV_FILE (user $USER_NAME)"
 
 # --------------------------------------------------------------------------- #
 # Step 6 - unit and legacy ports

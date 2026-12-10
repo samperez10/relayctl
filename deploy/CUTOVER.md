@@ -46,13 +46,19 @@ anything it flags before continuing.
 bash install.sh --allow-from 35.94.50.168
 ```
 
+It asks two questions first — username (default `relayd`) and password (Enter
+keeps the existing one, or generates). Over `ssh host 'bash ...'` there is no
+terminal, so use `ssh -t` if you want to be asked, or pass `--yes` to skip.
+
 What it does, in order:
 
 1. apt: `python3`, `curl`, `ca-certificates`
 2. swap, only below 900 MB of RAM and only when none exists
 3. sing-box into `/usr/local/bin` (skipped when already there)
 4. code into `/opt/relayd`, `/usr/local/bin/relayctl`
-5. `/etc/relayd/relayd.env` (0600, password generated once and kept)
+5. prompts for the proxy username (default `relayd`) and password — Enter keeps
+   the stored one, or generates a 24-character secret — then writes
+   `/etc/relayd/relayd.env` 0600. `--yes` skips the prompts.
 6. unit installed, `keycash-forwarder` stopped and disabled if it holds the ports
 7. daemon started, socket waited for, journal printed if it dies
 8. inventory copied to `/etc/relayd/seeds/inventory.json` and imported

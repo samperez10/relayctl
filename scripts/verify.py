@@ -4,7 +4,7 @@
 Run it on the relay host after cutover, or on a test box with real upstreams:
 
     python3 scripts/verify.py --socket /run/relayd.sock \
-        --user keycash --password "$RELAYD_PASSWORD"
+        --user relayd --password "$RELAYD_PASSWORD"
 
 It answers three questions the unit tests cannot:
 
@@ -155,7 +155,7 @@ async def main_async(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", default=None)
-    parser.add_argument("--user", default="keycash")
+    parser.add_argument("--user", default="relayd")
     parser.add_argument("--password", default="")
     parser.add_argument("--port", type=int, default=None, help="port to exercise")
     parser.add_argument("--seconds", type=float, default=8.0)

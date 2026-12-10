@@ -41,7 +41,7 @@ On Termux against the real 109-node inventory (12 Shadowsocks + 97 Reality):
 | Hot swap while traffic flows | 27-32 ms, 32 requests sampled, 0 failures, same engine pid |
 | Engine memory, 109 outbounds + 100 selectors + 100 inbounds | 59.5 MB |
 | Cold boot of 100 listeners | ~100 ms |
-| Unit tests | 136 |
+| Unit tests | 142 |
 
 Two behaviours that shaped the design were verified against sing-box 1.14.8:
 
@@ -104,6 +104,11 @@ swap only below 900 MB of RAM, installs the unit, stops `keycash-forwarder` if
 it holds the ports, imports the inventory, assigns 12 Shadowsocks and 13 Reality
 ports, verifies all 25 through the public path, and prints the lines for the app.
 
+It asks for the proxy username (default `relayd`) and password before writing
+`/etc/relayd/relayd.env`: Enter keeps the stored password, or generates one.
+`--yes` skips both questions, which is what happens anyway when there is no
+terminal.
+
 `bash relayd/install.sh --check` prints exactly what it would do and changes
 nothing. `--allow-from`, `--reality N`, `--no-swap`, `--keep-legacy`,
 `--password`, `--no-bootstrap` and `--apply-firewall` are documented in the
@@ -142,7 +147,7 @@ script header.
 | `/etc/relayd/engine.json` | 0600 | daemon, rendered config |
 | `/etc/relayd/engine.log` | 0600 | sing-box stdout/stderr |
 | `/etc/relayd/seeds/inventory.json` | 0600 | `install.sh`, copied from the upload |
-| `/etc/relayd/relayd.env` | 0600 | `install.sh`, password preserved on re-run |
+| `/etc/relayd/relayd.env` | 0600 | `install.sh`, from the prompt; preserved on re-run |
 | `/run/relayd.sock` | 0600 | daemon, JSON lines for the CLI |
 
 `nodes.json` is the inventory (URIs, credentials by reference); `state.json` is
@@ -169,7 +174,7 @@ scripts/merge_seeds.py  one inventory from panel and ss lists
 scripts/verify.py acceptance check
 seeds/            inventory.json lives here (gitignored), ships in the upload
 deploy/           unit, cutover, examples
-tests/            136 unit tests + fakes (no network required)
+tests/            142 unit tests + fakes (no network required)
 ```
 
 ## Design notes

@@ -63,7 +63,7 @@ def main(argv=None):
         help="engine binary",
     )
     run.add_argument("--api-port", type=int, default=None)
-    run.add_argument("--user", default=os.environ.get("RELAYD_USER", "keycash"))
+    run.add_argument("--user", default=os.environ.get("RELAYD_USER", "relayd"))
     run.add_argument(
         "--password", default=os.environ.get("RELAYD_PASSWORD", ""), help="proxy password"
     )
