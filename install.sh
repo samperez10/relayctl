@@ -262,6 +262,7 @@ ensure_service_user() {
     note "created unprivileged user $SERVICE_USER"
   fi
   install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$CONF"
+  install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" /run/relayd
   chown -R "$SERVICE_USER:$SERVICE_USER" "$CONF"
 }
 

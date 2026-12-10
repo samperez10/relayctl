@@ -81,6 +81,10 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(INSTALL.exists())
         result = subprocess.run(["bash", "-n", str(INSTALL)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        remote = ROOT / "deploy" / "remote-install.sh"
+        self.assertTrue(remote.exists())
+        res_sh = subprocess.run(["sh", "-n", str(remote)], capture_output=True, text=True)
+        self.assertEqual(res_sh.returncode, 0, res_sh.stderr)
 
     def test_it_needs_no_arguments_in_the_common_case(self):
         self.assertIn('NODES="$ROOT/seeds/inventory.json"', self.text)

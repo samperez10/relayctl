@@ -67,12 +67,16 @@ jobs:
           )
           bundle="relayd-v${version}-linux-amd64.tar.gz"
           tar czf "$bundle" -C "$stage" relayd
+          sed "s/__RELAYD_VERSION__/${version}/g" deploy/remote-install.sh > release-install.sh
+          chmod 0755 release-install.sh
           sha256sum "$bundle" relayd-tui-x86_64-unknown-linux-musl relayd-front-x86_64-unknown-linux-musl > SHA256SUMS
           cat SHA256SUMS
+          mv release-install.sh install.sh
 
       - uses: softprops/action-gh-release@v2
         with:
           files: |
+            install.sh
             relayd-v*-linux-amd64.tar.gz
             relayd-tui-x86_64-unknown-linux-musl
             relayd-front-x86_64-unknown-linux-musl
