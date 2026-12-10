@@ -43,6 +43,9 @@ class UnitFileTests(unittest.TestCase):
         self.assertEqual(self.unit["Group"], "relayd")
         self.assertEqual(self.unit["RuntimeDirectory"], "relayd")
         self.assertEqual(self.unit["RuntimeDirectoryMode"], "0750")
+        families = self.unit["RestrictAddressFamilies"].split()
+        for needed in ("AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"):
+            self.assertIn(needed, families)
 
     def test_restarts_are_unlimited(self):
         self.assertEqual(self.unit["Restart"], "always")

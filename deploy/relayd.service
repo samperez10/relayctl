@@ -39,7 +39,7 @@ ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # /run and /etc are read-only under ProtectSystem=strict; whitelist only what
 # the daemon owns.
 ReadWritePaths=/etc/relayd /run/relayd
