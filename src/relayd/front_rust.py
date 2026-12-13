@@ -97,6 +97,22 @@ class RustFront:
         self._maybe_refresh_stats_sync()
         return self._port_tunnels.get((str(key[0]), int(key[1])), 0)
 
+    def port_metrics(self):
+        """Return cumulative per-public-port traffic, active tunnel, and 502 counters."""
+        self._maybe_refresh_stats_sync()
+        keys = set(self._routes) | set(self._bytes_in) | set(self._bytes_out) | set(self._errors_502)
+        out = {}
+        for key in keys:
+            port = int(key[1])
+            bucket = out.setdefault(
+                port, {"bytes_in": 0, "bytes_out": 0, "tunnels": 0, "errors_502": 0}
+            )
+            bucket["bytes_in"] += int(self._bytes_in.get(key, 0))
+            bucket["bytes_out"] += int(self._bytes_out.get(key, 0))
+            bucket["tunnels"] += int(self._port_tunnels.get(key, 0))
+            bucket["errors_502"] += int(self._errors_502.get(key, 0))
+        return out
+
     @property
     def port_tunnels(self):
         self._maybe_refresh_stats_sync()

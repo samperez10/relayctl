@@ -1,18 +1,21 @@
 //! Drawing. Structured Ratatui layouts and semantic widgets (`Tabs`, `Table`,
 //! `Scrollbar`, `Block`, `Paragraph`) driven by pure formatting helpers.
 
-use crate::app::{App, EgressFocus, EgressModal, LiveSort, NodeSort, Overlay, PortSort, Screen};
+use crate::app::{
+    App, EgressFocus, EgressModal, LiveSort, NodeSort, Overlay, PortSort, Screen, UsageMetric,
+    UsageSort, UsageStyle,
+};
 use crate::format::{self, NodeField, PortField, GAP, MARKER};
 use crate::input::{InputField, PickerState};
 use crate::model::{PortRow, ProbeRow};
 use crate::theme::{Theme, Tone};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::symbols::scrollbar;
+use ratatui::symbols::{scrollbar, Marker};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
-    Table, TableState, Tabs, Wrap,
+    Axis, Block, Borders, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Table, TableState, Tabs, Wrap,
 };
 use ratatui::Frame;
 
@@ -109,6 +112,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Screen::Lines => render_lines(frame, app, &theme, body_area),
         Screen::Secrets => render_secrets(frame, app, &theme, body_area),
         Screen::Live => render_live(frame, app, &theme, body_area),
+        Screen::Usage => render_usage(frame, app, &theme, body_area),
         Screen::Logs => render_logs(frame, app, &theme, body_area),
         Screen::Settings => render_settings(frame, app, &theme, body_area),
         Screen::Firewall => render_firewall(frame, app, &theme, body_area),
@@ -401,37 +405,42 @@ fn header_line(app: &App, theme: &Theme, width: usize) -> Line<'static> {
 
 fn render_nav(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let width = area.width as usize;
-    if width >= 88 {
+    if width >= 92 {
+        let compact = width < 108;
         let titles: Vec<Line> = Screen::ALL
             .iter()
-            .enumerate()
-            .map(|(index, screen)| {
-                let num = format!("{}", index + 1);
+            .map(|screen| {
+                let num = screen.nav_key().to_string();
+                let name = if compact {
+                    screen.short_label()
+                } else {
+                    screen.label()
+                };
                 let active = *screen == app.screen;
                 if active {
                     Line::from(vec![
                         Span::styled(num, theme.accent().add_modifier(Modifier::BOLD)),
                         Span::styled(
-                            format!(" {}", screen.label()),
+                            format!(" {name}"),
                             theme.accent().add_modifier(Modifier::BOLD),
                         ),
                     ])
                 } else {
                     Line::from(vec![
                         Span::styled(num, theme.dim()),
-                        Span::styled(format!(" {}", screen.label()), theme.dim()),
+                        Span::styled(format!(" {name}"), theme.dim()),
                     ])
                 }
             })
             .collect();
-        let divider = if width >= 96 {
+        let divider = if width >= 98 {
             if theme.ascii {
                 " | "
             } else {
                 " · "
             }
         } else {
-            "  "
+            " "
         };
         let inset = Rect {
             x: area.x.saturating_add(1),
@@ -1297,6 +1306,15 @@ fn render_live(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     if app.paused {
         spans.push(Span::styled("   PAUSED", theme.warn()));
     }
+    let hidden_probes = app.hidden_probe_count();
+    if hidden_probes > 0 {
+        spans.push(Span::styled(
+            format!(" · {hidden_probes} probes hidden"),
+            theme.dim(),
+        ));
+    } else if app.show_probes {
+        spans.push(Span::styled(" · probes shown", theme.accent()));
+    }
     frame.render_widget(
         Paragraph::new(maybe_ascii(Line::from(spans), theme.ascii)),
         chunks[0],
@@ -1405,6 +1423,729 @@ fn render_live(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         height: chunks[1].height.saturating_sub(1),
     };
     render_scrollbar(frame, theme, body_rect, rows_data.len(), app.offset);
+}
+
+// --------------------------------------------------------------------------- //
+// Usage (mirrored area chart + Braille line chart + per-proxy breakdown)
+// --------------------------------------------------------------------------- //
+
+fn resample_max(values: &[u64], width: usize) -> Vec<u64> {
+    if width == 0 {
+        return Vec::new();
+    }
+    if values.is_empty() {
+        return vec![0; width];
+    }
+    let n = values.len();
+    let mut out = Vec::with_capacity(width);
+    for col in 0..width {
+        let start = (col * n) / width;
+        let end = (((col + 1) * n) / width).max(start + 1).min(n);
+        let peak = values[start..end].iter().copied().max().unwrap_or(0);
+        out.push(peak);
+    }
+    out
+}
+
+fn sparkline_str(values: &[u64], width: usize, ascii: bool) -> String {
+    let glyphs: &[char] = if ascii {
+        &['_', '.', ':', '-', '=', '+', '*', '#']
+    } else {
+        &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
+    };
+    let bins = resample_max(values, width);
+    let max_val = bins.iter().copied().max().unwrap_or(0);
+    let mut out = String::with_capacity(width * 3);
+    for v in bins {
+        if max_val == 0 || v == 0 {
+            out.push(glyphs[0]);
+        } else {
+            let idx = (((v as f64 / max_val as f64) * (glyphs.len() - 1) as f64).round() as usize)
+                .min(glyphs.len() - 1);
+            out.push(glyphs[idx]);
+        }
+    }
+    out
+}
+
+fn share_bar_str(part: u64, total: u64, width: usize, ascii: bool) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let (full, empty) = if ascii { ('#', '-') } else { ('█', '░') };
+    let filled = if total == 0 || part == 0 {
+        0
+    } else {
+        (((part as f64 / total as f64) * width as f64).round() as usize).clamp(1, width)
+    };
+    let mut out = String::with_capacity(width * 3);
+    for _ in 0..filled {
+        out.push(full);
+    }
+    for _ in filled..width {
+        out.push(empty);
+    }
+    out
+}
+
+fn fmt_rate(bps: u64) -> String {
+    format!("{}/s", format::human_bytes(bps))
+}
+
+fn render_usage(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
+    let chart_h = app.usage_chart_height() as u16;
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(chart_h),
+        Constraint::Min(3),
+    ])
+    .split(area);
+
+    let rows_data = app.filtered_usage_ports();
+    let scope_label = match app.selected_usage_port() {
+        Some(row) => {
+            if row.node.is_empty() {
+                format!("port {}", row.port)
+            } else {
+                format!("port {} ({})", row.port, row.node)
+            }
+        }
+        None => {
+            if app.filter.is_empty() {
+                format!("ALL ({} ports)", rows_data.len())
+            } else {
+                format!("ALL filtered ({} ports)", rows_data.len())
+            }
+        }
+    };
+
+    let t = &app.usage.totals;
+    let summary = format!(
+        "  scope: {scope_label} · {} · ↓ {} ({}) · ↑ {} ({}) · {} 502s",
+        app.usage_window.as_str(),
+        format::human_bytes(t.down),
+        fmt_rate(t.rate_down),
+        format::human_bytes(t.up),
+        fmt_rate(t.rate_up),
+        t.errors_502,
+    );
+    frame.render_widget(
+        Paragraph::new(maybe_ascii(
+            Line::from(Span::styled(
+                format::fit(&summary, chunks[0].width as usize, theme.ascii),
+                theme.dim(),
+            )),
+            theme.ascii,
+        )),
+        chunks[0],
+    );
+
+    match app.usage_style {
+        UsageStyle::Mirrored => render_mirrored_chart(frame, app, theme, chunks[1]),
+        UsageStyle::Braille => render_braille_chart(frame, app, theme, chunks[1]),
+    }
+
+    render_usage_table(frame, app, theme, chunks[2], &rows_data);
+}
+
+fn render_mirrored_chart(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
+    let win = app.usage_window.as_str();
+    let title = match app.usage_metric {
+        UsageMetric::Throughput => format!(" throughput · mirrored ({win} · down ↑  up ↓) "),
+        UsageMetric::Tunnels => format!(" active tunnels · area ({win}) "),
+        UsageMetric::Errors502 => format!(" 502 errors · area ({win}) "),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.dim())
+        .title(Span::styled(
+            if theme.ascii {
+                ascii_fold(&title)
+            } else {
+                title
+            },
+            theme.strong(),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 16 || inner.height < 3 {
+        return;
+    }
+
+    let axis_w: usize = 9;
+    let plot_w = (inner.width as usize).saturating_sub(axis_w + 1);
+    let plot_rows = (inner.height as usize).saturating_sub(1);
+    if plot_w == 0 || plot_rows == 0 {
+        return;
+    }
+
+    let up_glyphs: &[char] = if theme.ascii {
+        &[' ', '.', ':', '+', '#']
+    } else {
+        &[' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
+    };
+    let dn_glyphs: &[char] = if theme.ascii {
+        &[' ', '.', ':', '+', '#']
+    } else {
+        &[' ', '⠉', '⠛', '⠿', '⣿']
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner.height as usize);
+    let sep_v = if theme.ascii { "|" } else { "│" };
+    let sep_cross = if theme.ascii { "+" } else { "┼" };
+    let sep_h = if theme.ascii { "-" } else { "─" };
+
+    match app.usage_metric {
+        UsageMetric::Throughput if plot_rows >= 3 => {
+            let up_rows = (plot_rows - 1) / 2;
+            let dn_rows = plot_rows - 1 - up_rows;
+            let down_bins = resample_max(&app.usage.series.down_bps, plot_w);
+            let up_bins = resample_max(&app.usage.series.up_bps, plot_w);
+            let max_down = down_bins.iter().copied().max().unwrap_or(0).max(1);
+            let max_up = up_bins.iter().copied().max().unwrap_or(0).max(1);
+
+            for r in 0..up_rows {
+                let band_low = (up_rows - 1 - r) as f64 / up_rows as f64;
+                let band_span = 1.0 / up_rows as f64;
+                let label = if r == 0 {
+                    format!("{:>8} ", format!("↓{}", format::human_bytes(max_down)))
+                } else {
+                    " ".repeat(axis_w)
+                };
+                let mut row_str = String::with_capacity(plot_w * 3);
+                for &val in &down_bins {
+                    let norm = val as f64 / max_down as f64;
+                    let fill = ((norm - band_low) / band_span).clamp(0.0, 1.0);
+                    let idx = (fill * (up_glyphs.len() - 1) as f64).round() as usize;
+                    row_str.push(up_glyphs[idx.min(up_glyphs.len() - 1)]);
+                }
+                lines.push(maybe_ascii(
+                    Line::from(vec![
+                        Span::styled(label, theme.ok()),
+                        Span::styled(sep_v, theme.dim()),
+                        Span::styled(row_str, theme.ok()),
+                    ]),
+                    theme.ascii,
+                ));
+            }
+
+            lines.push(maybe_ascii(
+                Line::from(vec![
+                    Span::styled(format!("{:>8} ", "0B/s"), theme.dim()),
+                    Span::styled(sep_cross, theme.dim()),
+                    Span::styled(sep_h.repeat(plot_w), theme.dim()),
+                ]),
+                theme.ascii,
+            ));
+
+            for r in 0..dn_rows {
+                let band_low = r as f64 / dn_rows as f64;
+                let band_span = 1.0 / dn_rows as f64;
+                let label = if r + 1 == dn_rows {
+                    format!("{:>8} ", format!("↑{}", format::human_bytes(max_up)))
+                } else {
+                    " ".repeat(axis_w)
+                };
+                let mut row_str = String::with_capacity(plot_w * 3);
+                for &val in &up_bins {
+                    let norm = val as f64 / max_up as f64;
+                    let fill = ((norm - band_low) / band_span).clamp(0.0, 1.0);
+                    let idx = (fill * (dn_glyphs.len() - 1) as f64).round() as usize;
+                    row_str.push(dn_glyphs[idx.min(dn_glyphs.len() - 1)]);
+                }
+                lines.push(maybe_ascii(
+                    Line::from(vec![
+                        Span::styled(label, theme.warn()),
+                        Span::styled(sep_v, theme.dim()),
+                        Span::styled(row_str, theme.warn()),
+                    ]),
+                    theme.ascii,
+                ));
+            }
+        }
+        _ => {
+            let (raw, style, unit) = match app.usage_metric {
+                UsageMetric::Throughput => (&app.usage.series.down_bps, theme.ok(), "B/s"),
+                UsageMetric::Tunnels => (&app.usage.series.tunnels, theme.accent(), ""),
+                UsageMetric::Errors502 => (&app.usage.series.errors_502, theme.bad(), ""),
+            };
+            let bins = resample_max(raw, plot_w);
+            let max_val = bins.iter().copied().max().unwrap_or(0).max(1);
+            for r in 0..plot_rows {
+                let band_low = (plot_rows - 1 - r) as f64 / plot_rows as f64;
+                let band_span = 1.0 / plot_rows as f64;
+                let label = if r == 0 {
+                    let top = if unit.is_empty() {
+                        max_val.to_string()
+                    } else {
+                        format::human_bytes(max_val)
+                    };
+                    format!("{top:>8} ")
+                } else if r + 1 == plot_rows {
+                    format!("{:>8} ", "0")
+                } else {
+                    " ".repeat(axis_w)
+                };
+                let mut row_str = String::with_capacity(plot_w * 3);
+                for &val in &bins {
+                    let norm = val as f64 / max_val as f64;
+                    let fill = ((norm - band_low) / band_span).clamp(0.0, 1.0);
+                    let idx = (fill * (up_glyphs.len() - 1) as f64).round() as usize;
+                    row_str.push(up_glyphs[idx.min(up_glyphs.len() - 1)]);
+                }
+                lines.push(maybe_ascii(
+                    Line::from(vec![
+                        Span::styled(label, style),
+                        Span::styled(sep_v, theme.dim()),
+                        Span::styled(row_str, style),
+                    ]),
+                    theme.ascii,
+                ));
+            }
+        }
+    }
+
+    let labels = app.usage_window.axis_labels();
+    let mut x_axis = vec![' '; plot_w];
+    for (idx, lbl) in labels.iter().enumerate() {
+        let pos = if idx == labels.len() - 1 {
+            plot_w.saturating_sub(lbl.len())
+        } else {
+            (idx * plot_w) / (labels.len() - 1)
+        };
+        for (o, ch) in lbl.chars().enumerate() {
+            if pos + o < plot_w {
+                x_axis[pos + o] = ch;
+            }
+        }
+    }
+    let x_str: String = x_axis.into_iter().collect();
+    lines.push(Line::from(vec![
+        Span::raw(" ".repeat(axis_w + 1)),
+        Span::styled(x_str, theme.dim()),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_braille_chart(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
+    let win = app.usage_window.as_str();
+    let marker = if theme.ascii {
+        Marker::Dot
+    } else {
+        Marker::Braille
+    };
+
+    let (title, series_a, series_b, style_a, style_b, max_y, top_lbl) = match app.usage_metric {
+        UsageMetric::Throughput => {
+            let down: Vec<(f64, f64)> = app
+                .usage
+                .series
+                .down_bps
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as f64, v as f64))
+                .collect();
+            let up: Vec<(f64, f64)> = app
+                .usage
+                .series
+                .up_bps
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as f64, v as f64))
+                .collect();
+            let peak = app
+                .usage
+                .series
+                .down_bps
+                .iter()
+                .chain(app.usage.series.up_bps.iter())
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            (
+                format!(" throughput · line ({win} · green=down  yellow=up) "),
+                down,
+                Some(up),
+                theme.ok(),
+                theme.warn(),
+                peak as f64,
+                fmt_rate(peak),
+            )
+        }
+        UsageMetric::Tunnels => {
+            let pts: Vec<(f64, f64)> = app
+                .usage
+                .series
+                .tunnels
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as f64, v as f64))
+                .collect();
+            let peak = app
+                .usage
+                .series
+                .tunnels
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            (
+                format!(" active tunnels · line ({win}) "),
+                pts,
+                None,
+                theme.accent(),
+                theme.dim(),
+                peak as f64,
+                peak.to_string(),
+            )
+        }
+        UsageMetric::Errors502 => {
+            let pts: Vec<(f64, f64)> = app
+                .usage
+                .series
+                .errors_502
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as f64, v as f64))
+                .collect();
+            let peak = app
+                .usage
+                .series
+                .errors_502
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            (
+                format!(" 502 errors · line ({win}) "),
+                pts,
+                None,
+                theme.bad(),
+                theme.dim(),
+                peak as f64,
+                peak.to_string(),
+            )
+        }
+    };
+
+    let x_max = series_a.len().saturating_sub(1).max(1) as f64;
+    let mut datasets = vec![Dataset::default()
+        .marker(marker)
+        .graph_type(GraphType::Line)
+        .style(style_a)
+        .data(&series_a)];
+    if let Some(ref b) = series_b {
+        datasets.push(
+            Dataset::default()
+                .marker(marker)
+                .graph_type(GraphType::Line)
+                .style(style_b)
+                .data(b),
+        );
+    }
+
+    let x_labels: Vec<Span> = app
+        .usage_window
+        .axis_labels()
+        .iter()
+        .map(|s| Span::styled(*s, theme.dim()))
+        .collect();
+    let y_labels = vec![
+        Span::styled("0", theme.dim()),
+        Span::styled(top_lbl, theme.dim()),
+    ];
+
+    let chart = Chart::new(datasets)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_set(theme.border_set())
+                .border_style(theme.dim())
+                .title(Span::styled(
+                    if theme.ascii {
+                        ascii_fold(&title)
+                    } else {
+                        title
+                    },
+                    theme.strong(),
+                )),
+        )
+        .x_axis(Axis::default().bounds([0.0, x_max]).labels(x_labels))
+        .y_axis(Axis::default().bounds([0.0, max_y]).labels(y_labels));
+
+    frame.render_widget(chart, area);
+}
+
+fn render_usage_table(
+    frame: &mut Frame,
+    app: &App,
+    theme: &Theme,
+    area: Rect,
+    rows_data: &[crate::model::UsagePortRow],
+) {
+    let width = area.width as usize;
+    let show_spark = width >= 80;
+    let show_share = width >= 66;
+    let arrow = if theme.ascii { "v" } else { "▼" };
+
+    let total_bytes: u64 = rows_data.iter().map(|r| r.down.saturating_add(r.up)).sum();
+
+    let mut header_cells = vec![
+        Cell::from(Span::styled(
+            if app.usage_sort == UsageSort::Port {
+                format!("PORT{arrow}")
+            } else {
+                "PORT".into()
+            },
+            if app.usage_sort == UsageSort::Port {
+                theme.accent()
+            } else {
+                theme.dim()
+            },
+        )),
+        Cell::from(Span::styled("NODE", theme.dim())),
+        Cell::from(
+            Line::from(Span::styled(
+                if app.usage_sort == UsageSort::Total {
+                    format!("DOWN{arrow}")
+                } else {
+                    "DOWN".into()
+                },
+                if app.usage_sort == UsageSort::Total {
+                    theme.accent()
+                } else {
+                    theme.dim()
+                },
+            ))
+            .alignment(Alignment::Right),
+        ),
+        Cell::from(Line::from(Span::styled("UP", theme.dim())).alignment(Alignment::Right)),
+        Cell::from(
+            Line::from(Span::styled(
+                if app.usage_sort == UsageSort::Rate {
+                    format!("RATE{arrow}")
+                } else {
+                    "RATE".into()
+                },
+                if app.usage_sort == UsageSort::Rate {
+                    theme.accent()
+                } else {
+                    theme.dim()
+                },
+            ))
+            .alignment(Alignment::Right),
+        ),
+        Cell::from(
+            Line::from(Span::styled(
+                if app.usage_sort == UsageSort::Errors {
+                    format!("502{arrow}")
+                } else {
+                    "502".into()
+                },
+                if app.usage_sort == UsageSort::Errors {
+                    theme.accent()
+                } else {
+                    theme.dim()
+                },
+            ))
+            .alignment(Alignment::Right),
+        ),
+    ];
+    let mut constraints = vec![
+        Constraint::Length(5),
+        Constraint::Fill(1),
+        Constraint::Length(7),
+        Constraint::Length(7),
+        Constraint::Length(9),
+        Constraint::Length(4),
+    ];
+    if show_share {
+        header_cells.push(Cell::from(Span::styled("SHARE", theme.dim())));
+        constraints.push(Constraint::Length(8));
+    }
+    if show_spark {
+        header_cells.push(Cell::from(Span::styled(
+            format!("ACTIVITY ({})", app.usage_window.as_str()),
+            theme.dim(),
+        )));
+        constraints.push(Constraint::Length(16));
+    }
+
+    let mut table_rows: Vec<Row> = Vec::with_capacity(1 + rows_data.len());
+    let all_down: u64 = rows_data.iter().map(|r| r.down).sum();
+    let all_up: u64 = rows_data.iter().map(|r| r.up).sum();
+    let all_rate: u64 = rows_data
+        .iter()
+        .map(|r| r.rate_down.saturating_add(r.rate_up))
+        .sum();
+    let all_502: u64 = rows_data.iter().map(|r| r.errors_502).sum();
+    let all_label = if app.filter.is_empty() {
+        format!("all {} ports", rows_data.len())
+    } else {
+        format!("filtered ({} ports)", rows_data.len())
+    };
+    let mut all_cells = vec![
+        Cell::from(Span::styled(
+            "ALL",
+            theme.accent().add_modifier(Modifier::BOLD),
+        )),
+        Cell::from(Span::styled(all_label, theme.strong())),
+        Cell::from(
+            Line::from(Span::styled(format::human_bytes(all_down), theme.ok()))
+                .alignment(Alignment::Right),
+        ),
+        Cell::from(
+            Line::from(Span::styled(format::human_bytes(all_up), theme.warn()))
+                .alignment(Alignment::Right),
+        ),
+        Cell::from(Line::from(fmt_rate(all_rate)).alignment(Alignment::Right)),
+        Cell::from(
+            Line::from(Span::styled(
+                all_502.to_string(),
+                if all_502 > 0 {
+                    theme.bad()
+                } else {
+                    theme.dim()
+                },
+            ))
+            .alignment(Alignment::Right),
+        ),
+    ];
+    if show_share {
+        all_cells.push(Cell::from(Span::styled(
+            share_bar_str(total_bytes, total_bytes.max(1), 8, theme.ascii),
+            theme.accent(),
+        )));
+    }
+    if show_spark {
+        all_cells.push(Cell::from(Span::styled(
+            sparkline_str(&app.usage.totals.spark, 16, theme.ascii),
+            theme.ok(),
+        )));
+    }
+    table_rows.push(Row::new(all_cells).height(1));
+
+    for (idx, row) in rows_data.iter().enumerate() {
+        let selected = idx + 1 == app.selected;
+        let row_total = row.down.saturating_add(row.up);
+        let row_rate = row.rate_down.saturating_add(row.rate_up);
+        let mut cells = vec![
+            Cell::from(Span::styled(
+                row.port.to_string(),
+                if selected {
+                    theme.accent()
+                } else {
+                    Style::default()
+                },
+            )),
+            Cell::from(Span::styled(
+                if row.node.is_empty() {
+                    "-".to_string()
+                } else {
+                    row.node.clone()
+                },
+                if selected {
+                    theme.strong()
+                } else {
+                    Style::default()
+                },
+            )),
+            Cell::from(
+                Line::from(Span::styled(
+                    format::human_bytes(row.down),
+                    if row.down > 0 {
+                        theme.ok()
+                    } else {
+                        theme.dim()
+                    },
+                ))
+                .alignment(Alignment::Right),
+            ),
+            Cell::from(
+                Line::from(Span::styled(
+                    format::human_bytes(row.up),
+                    if row.up > 0 {
+                        theme.warn()
+                    } else {
+                        theme.dim()
+                    },
+                ))
+                .alignment(Alignment::Right),
+            ),
+            Cell::from(
+                Line::from(Span::styled(
+                    fmt_rate(row_rate),
+                    if row_rate > 0 {
+                        Style::default()
+                    } else {
+                        theme.dim()
+                    },
+                ))
+                .alignment(Alignment::Right),
+            ),
+            Cell::from(
+                Line::from(Span::styled(
+                    row.errors_502.to_string(),
+                    if row.errors_502 > 0 {
+                        theme.bad()
+                    } else {
+                        theme.dim()
+                    },
+                ))
+                .alignment(Alignment::Right),
+            ),
+        ];
+        if show_share {
+            cells.push(Cell::from(Span::styled(
+                share_bar_str(row_total, total_bytes, 8, theme.ascii),
+                if row_total > 0 {
+                    theme.accent()
+                } else {
+                    theme.dim()
+                },
+            )));
+        }
+        if show_spark {
+            cells.push(Cell::from(Span::styled(
+                sparkline_str(&row.spark, 16, theme.ascii),
+                if row_total > 0 {
+                    theme.ok()
+                } else {
+                    theme.dim()
+                },
+            )));
+        }
+        table_rows.push(Row::new(cells).height(1));
+    }
+
+    let table = Table::new(table_rows, constraints)
+        .header(Row::new(header_cells).height(1))
+        .column_spacing(GAP as u16)
+        .highlight_symbol(Span::styled(theme.marker(), theme.accent()))
+        .row_highlight_style(theme.selected_row());
+
+    let mut state = TableState::default().with_selected(Some(app.selected));
+    *state.offset_mut() = app.offset;
+
+    let inner = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width.saturating_sub(1),
+        height: area.height,
+    };
+    frame.render_stateful_widget(table, inner, &mut state);
+    let body_rect = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: area.width,
+        height: area.height.saturating_sub(1),
+    };
+    render_scrollbar(frame, theme, body_rect, 1 + rows_data.len(), app.offset);
 }
 
 fn render_logs(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
@@ -2218,11 +2959,12 @@ fn render_egress_modal(frame: &mut Frame, theme: &Theme, area: Rect, modal: &Egr
 
 fn render_help(frame: &mut Frame, theme: &Theme, area: Rect) {
     let rows = vec![
-        ("1-9 / ← → / tab", "switch screen"),
+        ("1-9, 0 / ← → / tab", "switch screen (7 usage · 0 firewall)"),
         ("j k ↑ ↓ / PgUp Dn", "move selection / page"),
-        ("g G / Home End", "first / last row"),
+        ("g G / Home End", "first / last row (usage: g graph style)"),
         ("/", "filter current screen"),
         ("s / t / e", "sort table / node tier / log level"),
+        ("w / m / p", "usage: window / metric · live: probes"),
         ("ctrl-p", "open command palette"),
         ("enter", "open detail / edit / toggle bool"),
         ("a m d p r", "ports: add, move, rm, pin, rotate"),

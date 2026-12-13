@@ -25,19 +25,21 @@ pub enum Screen {
     Lines,
     Secrets,
     Live,
+    Usage,
     Logs,
     Settings,
     Firewall,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 9] = [
+    pub const ALL: [Screen; 10] = [
         Screen::Ports,
         Screen::Nodes,
         Screen::Check,
         Screen::Lines,
         Screen::Secrets,
         Screen::Live,
+        Screen::Usage,
         Screen::Logs,
         Screen::Settings,
         Screen::Firewall,
@@ -50,6 +52,13 @@ impl Screen {
             .unwrap_or(0)
     }
 
+    pub fn nav_key(self) -> char {
+        match self.index() {
+            9 => '0',
+            idx => char::from_digit((idx + 1) as u32, 10).unwrap_or('1'),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Screen::Ports => "ports",
@@ -58,9 +67,18 @@ impl Screen {
             Screen::Lines => "lines",
             Screen::Secrets => "secrets",
             Screen::Live => "live",
+            Screen::Usage => "usage",
             Screen::Logs => "logs",
             Screen::Settings => "settings",
             Screen::Firewall => "firewall",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Screen::Settings => "set",
+            Screen::Firewall => "fw",
+            other => other.label(),
         }
     }
 
@@ -72,6 +90,7 @@ impl Screen {
             Screen::Lines => "host:port:user:pass rows for the client",
             Screen::Secrets => "one password per port, with age and grace",
             Screen::Live => "tunnels open right now",
+            Screen::Usage => "throughput graph and per-proxy traffic history",
             Screen::Logs => "recent daemon journal and engine output",
             Screen::Settings => "tunables",
             Screen::Firewall => "rules for the assigned port range",
@@ -85,7 +104,8 @@ impl Screen {
             Screen::Check => "⏎ detail  l liveness  c full path",
             Screen::Lines => "v mask/show  y copy  w save 0600",
             Screen::Secrets => "r rotate  R all  y copy row",
-            Screen::Live => "space pause  s sort  R refresh",
+            Screen::Live => "space pause  p probes  s sort  R refresh",
+            Screen::Usage => "↑↓ proxy  w window  m metric  g graph  s sort  / filter  R refresh",
             Screen::Logs => "f follow  e level  / filter  R refresh",
             Screen::Settings => "⏎ edit/toggle  R refresh",
             Screen::Firewall => "a add  space toggle  d rm  e manage  c copy rule  R refresh",
@@ -95,14 +115,19 @@ impl Screen {
     pub fn auto_refreshes(self) -> bool {
         matches!(
             self,
-            Screen::Ports | Screen::Nodes | Screen::Secrets | Screen::Live | Screen::Logs
+            Screen::Ports
+                | Screen::Nodes
+                | Screen::Secrets
+                | Screen::Live
+                | Screen::Usage
+                | Screen::Logs
         )
     }
 
     pub fn filterable(self) -> bool {
         matches!(
             self,
-            Screen::Ports | Screen::Nodes | Screen::Lines | Screen::Logs
+            Screen::Ports | Screen::Nodes | Screen::Lines | Screen::Usage | Screen::Logs
         )
     }
 }
@@ -190,6 +215,118 @@ impl LiveSort {
             LiveSort::Download => "down",
             LiveSort::Upload => "up",
             LiveSort::Port => "port",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageWindow {
+    #[default]
+    M15,
+    H1,
+    H24,
+}
+
+impl UsageWindow {
+    pub fn next(self) -> Self {
+        match self {
+            UsageWindow::M15 => UsageWindow::H1,
+            UsageWindow::H1 => UsageWindow::H24,
+            UsageWindow::H24 => UsageWindow::M15,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UsageWindow::M15 => "15m",
+            UsageWindow::H1 => "1h",
+            UsageWindow::H24 => "24h",
+        }
+    }
+
+    pub fn axis_labels(self) -> [&'static str; 4] {
+        match self {
+            UsageWindow::M15 => ["-15m", "-10m", "-5m", "now"],
+            UsageWindow::H1 => ["-1h", "-40m", "-20m", "now"],
+            UsageWindow::H24 => ["-24h", "-16h", "-8h", "now"],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageMetric {
+    #[default]
+    Throughput,
+    Tunnels,
+    Errors502,
+}
+
+impl UsageMetric {
+    pub fn next(self) -> Self {
+        match self {
+            UsageMetric::Throughput => UsageMetric::Tunnels,
+            UsageMetric::Tunnels => UsageMetric::Errors502,
+            UsageMetric::Errors502 => UsageMetric::Throughput,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UsageMetric::Throughput => "throughput",
+            UsageMetric::Tunnels => "tunnels",
+            UsageMetric::Errors502 => "502 errors",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageStyle {
+    #[default]
+    Mirrored,
+    Braille,
+}
+
+impl UsageStyle {
+    pub fn toggle(self) -> Self {
+        match self {
+            UsageStyle::Mirrored => UsageStyle::Braille,
+            UsageStyle::Braille => UsageStyle::Mirrored,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UsageStyle::Mirrored => "mirrored",
+            UsageStyle::Braille => "line",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageSort {
+    #[default]
+    Total,
+    Rate,
+    Errors,
+    Port,
+}
+
+impl UsageSort {
+    pub fn next(self) -> Self {
+        match self {
+            UsageSort::Total => UsageSort::Rate,
+            UsageSort::Rate => UsageSort::Errors,
+            UsageSort::Errors => UsageSort::Port,
+            UsageSort::Port => UsageSort::Total,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UsageSort::Total => "total",
+            UsageSort::Rate => "rate",
+            UsageSort::Errors => "502",
+            UsageSort::Port => "port",
         }
     }
 }
@@ -358,6 +495,7 @@ pub struct App {
     pub ports: Vec<PortRow>,
     pub nodes: Vec<NodeRow>,
     pub live: LiveData,
+    pub usage: UsageData,
     pub secrets: SecretData,
     pub settings: Vec<(String, Value)>,
     pub firewall: Vec<String>,
@@ -373,6 +511,11 @@ pub struct App {
     pub port_sort: PortSort,
     pub node_sort: NodeSort,
     pub live_sort: LiveSort,
+    pub usage_window: UsageWindow,
+    pub usage_metric: UsageMetric,
+    pub usage_style: UsageStyle,
+    pub usage_sort: UsageSort,
+    pub show_probes: bool,
     pub tier_filter: Option<&'static str>,
     pub log_level: LogLevel,
     pub secrets_visible: bool,
@@ -408,6 +551,7 @@ impl App {
             ports: Vec::new(),
             nodes: Vec::new(),
             live: LiveData::default(),
+            usage: UsageData::default(),
             secrets: SecretData::default(),
             settings: Vec::new(),
             firewall: Vec::new(),
@@ -423,6 +567,11 @@ impl App {
             port_sort: PortSort::Port,
             node_sort: NodeSort::Score,
             live_sort: LiveSort::Download,
+            usage_window: UsageWindow::M15,
+            usage_metric: UsageMetric::Throughput,
+            usage_style: UsageStyle::Mirrored,
+            usage_sort: UsageSort::Total,
+            show_probes: false,
             tier_filter: None,
             log_level: LogLevel::All,
             secrets_visible: false,
@@ -554,6 +703,9 @@ impl App {
                 Ok(RefreshPayload::Live(live)) => {
                     self.update_live_rates(&live);
                     self.live = live;
+                }
+                Ok(RefreshPayload::Usage(usage)) => {
+                    self.usage = usage;
                 }
                 Ok(RefreshPayload::Secrets(secrets)) => self.secrets = secrets,
                 Ok(RefreshPayload::Lines(lines)) => self.lines = lines,
@@ -806,12 +958,27 @@ impl App {
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
         self.refreshing = true;
         self.dirty = true;
+        let (usage_port, usage_ports) = if self.screen == Screen::Usage {
+            if let Some(row) = self.selected_usage_port() {
+                (Some(row.port), None)
+            } else if !self.filter.is_empty() {
+                let ids: Vec<u16> = self.filtered_usage_ports().iter().map(|r| r.port).collect();
+                (None, Some(ids))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         self.worker.send_refresh(RefreshReq {
             gen: self.refresh_gen,
             screen: self.screen,
             root: self.status.root.clone(),
             follow_logs: self.following || self.logs.is_empty(),
             also_nodes: self.screen == Screen::Ports && self.nodes.is_empty(),
+            usage_window: self.usage_window.as_str().to_string(),
+            usage_port,
+            usage_ports,
         });
     }
 
@@ -885,6 +1052,7 @@ impl App {
             Screen::Nodes => self.filtered_nodes().len(),
             Screen::Secrets => self.secrets.ports.len(),
             Screen::Live => self.sorted_live().len(),
+            Screen::Usage => 1 + self.filtered_usage_ports().len(),
             Screen::Check => self.check.len(),
             Screen::Lines => self.filtered_lines().len(),
             Screen::Logs => self.filtered_logs().len(),
@@ -1003,14 +1171,64 @@ impl App {
         rows
     }
 
+    pub fn hidden_probe_count(&self) -> usize {
+        if self.show_probes {
+            return 0;
+        }
+        self.live.connections.iter().filter(|c| c.is_probe).count()
+    }
+
     pub fn sorted_live(&self) -> Vec<Connection> {
-        let mut rows = self.live.connections.clone();
+        let mut rows: Vec<Connection> = self
+            .live
+            .connections
+            .iter()
+            .filter(|row| self.show_probes || !row.is_probe)
+            .cloned()
+            .collect();
         match self.live_sort {
             LiveSort::Download => rows.sort_by_key(|row| std::cmp::Reverse(row.download)),
             LiveSort::Upload => rows.sort_by_key(|row| std::cmp::Reverse(row.upload)),
             LiveSort::Port => rows.sort_by_key(|row| row.port.unwrap_or(u16::MAX)),
         }
         rows
+    }
+
+    pub fn filtered_usage_ports(&self) -> Vec<UsagePortRow> {
+        let needle = self.filter.to_lowercase();
+        let mut rows: Vec<UsagePortRow> = self
+            .usage
+            .ports
+            .iter()
+            .filter(|row| {
+                needle.is_empty()
+                    || row.port.to_string().contains(&needle)
+                    || row.node.to_lowercase().contains(&needle)
+                    || row.tier.to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect();
+        match self.usage_sort {
+            UsageSort::Total => {
+                rows.sort_by_key(|r| (std::cmp::Reverse(r.down.saturating_add(r.up)), r.port))
+            }
+            UsageSort::Rate => rows.sort_by_key(|r| {
+                (
+                    std::cmp::Reverse(r.rate_down.saturating_add(r.rate_up)),
+                    r.port,
+                )
+            }),
+            UsageSort::Errors => rows.sort_by_key(|r| (std::cmp::Reverse(r.errors_502), r.port)),
+            UsageSort::Port => rows.sort_by_key(|r| r.port),
+        }
+        rows
+    }
+
+    pub fn selected_usage_port(&self) -> Option<UsagePortRow> {
+        if self.selected == 0 {
+            return None;
+        }
+        self.filtered_usage_ports().get(self.selected - 1).cloned()
     }
 
     pub fn filtered_lines(&self) -> Vec<String> {
@@ -1074,8 +1292,21 @@ impl App {
         ) {
             chrome += 1;
         }
+        if self.screen == Screen::Usage {
+            chrome += self.usage_chart_height() + 2;
+        }
         let detail = if self.detail_visible() { 4 } else { 0 };
         self.height.saturating_sub(chrome + detail).max(1)
+    }
+
+    pub fn usage_chart_height(&self) -> usize {
+        if self.height >= 28 {
+            10
+        } else if self.height >= 20 {
+            8
+        } else {
+            6
+        }
     }
 
     pub fn detail_visible(&self) -> bool {
@@ -1087,6 +1318,11 @@ impl App {
         if total == 0 {
             return;
         }
+        let prev_scope = if self.screen == Screen::Usage {
+            self.selected_usage_port().map(|r| r.port)
+        } else {
+            None
+        };
         let next = (self.selected as isize + delta).clamp(0, total - 1) as usize;
         if self.screen == Screen::Logs && next < self.selected {
             self.following = false;
@@ -1094,6 +1330,12 @@ impl App {
         self.selected = next;
         self.clamp();
         self.dirty = true;
+        if self.screen == Screen::Usage {
+            let next_scope = self.selected_usage_port().map(|r| r.port);
+            if next_scope != prev_scope {
+                self.refresh();
+            }
+        }
     }
 
     pub fn screen_by(&mut self, delta: isize) {
@@ -1129,6 +1371,10 @@ impl App {
             Screen::Live => {
                 self.live_sort = self.live_sort.next();
                 self.note(format!("sorted tunnels by {}", self.live_sort.label()));
+            }
+            Screen::Usage => {
+                self.usage_sort = self.usage_sort.next();
+                self.note(format!("sorted usage by {}", self.usage_sort.label()));
             }
             _ => return,
         }
@@ -1770,6 +2016,64 @@ impl App {
         }
     }
 
+    fn reveal_usage_detail(&mut self) {
+        let win = self.usage_window.as_str();
+        if let Some(row) = self.selected_usage_port() {
+            let lines = vec![
+                format!(
+                    "node     {} ({})",
+                    if row.node.is_empty() { "-" } else { &row.node },
+                    if row.tier.is_empty() { "-" } else { &row.tier }
+                ),
+                format!(
+                    "{win:<8} ↓ {}   ↑ {}",
+                    format::human_bytes(row.down),
+                    format::human_bytes(row.up)
+                ),
+                format!(
+                    "all-time ↓ {}   ↑ {}",
+                    format::human_bytes(row.total_down),
+                    format::human_bytes(row.total_up)
+                ),
+                format!(
+                    "rate     ↓ {}/s   ↑ {}/s",
+                    format::human_bytes(row.rate_down),
+                    format::human_bytes(row.rate_up)
+                ),
+                format!(
+                    "tunnels  {} active · {} 502 errors ({win})",
+                    row.tunnels, row.errors_502
+                ),
+            ];
+            self.reveal(&format!("usage port {}", row.port), lines);
+        } else {
+            let t = &self.usage.totals;
+            let lines = vec![
+                format!("scope    ALL ({} ports)", self.filtered_usage_ports().len()),
+                format!(
+                    "{win:<8} ↓ {}   ↑ {}",
+                    format::human_bytes(t.down),
+                    format::human_bytes(t.up)
+                ),
+                format!(
+                    "rate     ↓ {}/s   ↑ {}/s",
+                    format::human_bytes(t.rate_down),
+                    format::human_bytes(t.rate_up)
+                ),
+                format!(
+                    "peak     ↓ {}/s   ↑ {}/s",
+                    format::human_bytes(t.peak_down_bps),
+                    format::human_bytes(t.peak_up_bps)
+                ),
+                format!(
+                    "tunnels  {} active · {} 502 errors ({win})",
+                    t.tunnels, t.errors_502
+                ),
+            ];
+            self.reveal(&format!("usage summary ({win})"), lines);
+        }
+    }
+
     // -- keyboard handling -------------------------------------------------
 
     pub fn on_key(&mut self, key: KeyEvent) {
@@ -1800,6 +2104,9 @@ impl App {
                 if !self.filter.is_empty() {
                     self.filter.clear();
                     self.clamp();
+                    if self.screen == Screen::Usage {
+                        self.refresh();
+                    }
                 } else if self.screen == Screen::Nodes && self.tier_filter.is_some() {
                     self.tier_filter = None;
                     self.clamp();
@@ -1818,18 +2125,46 @@ impl App {
             KeyCode::PageDown => self.move_by(self.rows_height() as isize),
             KeyCode::PageUp => self.move_by(-(self.rows_height() as isize)),
             KeyCode::Char('g') | KeyCode::Home => {
-                if self.screen == Screen::Logs {
-                    self.following = false;
+                if self.screen == Screen::Usage && key.code == KeyCode::Char('g') {
+                    self.usage_style = self.usage_style.toggle();
+                    self.note(format!("graph style: {}", self.usage_style.label()));
+                } else {
+                    if self.screen == Screen::Logs {
+                        self.following = false;
+                    }
+                    let prev_scope = if self.screen == Screen::Usage {
+                        self.selected_usage_port().map(|r| r.port)
+                    } else {
+                        None
+                    };
+                    self.selected = 0;
+                    self.clamp();
+                    if self.screen == Screen::Usage
+                        && self.selected_usage_port().map(|r| r.port) != prev_scope
+                    {
+                        self.refresh();
+                    }
                 }
-                self.selected = 0;
-                self.clamp();
             }
             KeyCode::Char('G') | KeyCode::End => {
+                let prev_scope = if self.screen == Screen::Usage {
+                    self.selected_usage_port().map(|r| r.port)
+                } else {
+                    None
+                };
                 self.selected = self.row_count().saturating_sub(1);
                 self.clamp();
+                if self.screen == Screen::Usage
+                    && self.selected_usage_port().map(|r| r.port) != prev_scope
+                {
+                    self.refresh();
+                }
             }
             KeyCode::Char('s')
-                if matches!(self.screen, Screen::Ports | Screen::Nodes | Screen::Live) =>
+                if matches!(
+                    self.screen,
+                    Screen::Ports | Screen::Nodes | Screen::Live | Screen::Usage
+                ) =>
             {
                 self.cycle_sort();
             }
@@ -1862,8 +2197,15 @@ impl App {
             }
             KeyCode::Char(digit) if digit.is_ascii_digit() => {
                 if let Some(index) = digit.to_digit(10) {
-                    if (1..=9).contains(&index) {
-                        self.switch(Screen::ALL[(index - 1) as usize]);
+                    let target = if index == 0 {
+                        Some(9usize)
+                    } else {
+                        Some((index - 1) as usize)
+                    };
+                    if let Some(slot) = target {
+                        if let Some(screen) = Screen::ALL.get(slot).copied() {
+                            self.switch(screen);
+                        }
                     }
                 }
             }
@@ -1906,6 +2248,7 @@ impl App {
                 }
                 Screen::Nodes => self.run(Command::ProbeNode(self.selected)),
                 Screen::Settings => self.run(Command::EditSetting(self.selected)),
+                Screen::Usage => self.reveal_usage_detail(),
                 Screen::Lines | Screen::Secrets | Screen::Firewall | Screen::Check => {
                     self.run(Command::Reveal)
                 }
@@ -2004,6 +2347,24 @@ impl App {
             KeyCode::Char(' ') if self.screen == Screen::Live => {
                 self.paused = !self.paused;
             }
+            KeyCode::Char('p') if self.screen == Screen::Live => {
+                self.show_probes = !self.show_probes;
+                self.clamp();
+                self.note(if self.show_probes {
+                    "showing internal health probes"
+                } else {
+                    "hiding internal health probes"
+                });
+            }
+            KeyCode::Char('w') if self.screen == Screen::Usage => {
+                self.usage_window = self.usage_window.next();
+                self.note(format!("usage window: {}", self.usage_window.as_str()));
+                self.refresh();
+            }
+            KeyCode::Char('m') if self.screen == Screen::Usage => {
+                self.usage_metric = self.usage_metric.next();
+                self.note(format!("usage metric: {}", self.usage_metric.label()));
+            }
             KeyCode::Char('f') if self.screen == Screen::Logs => {
                 self.following = !self.following;
                 if self.following {
@@ -2051,6 +2412,9 @@ impl App {
                         self.offset = 0;
                         self.overlay = Overlay::None;
                         self.clamp();
+                        if self.screen == Screen::Usage {
+                            self.refresh();
+                        }
                     }
                     _ => {
                         if input.handle_key(key) {
@@ -2547,10 +2911,10 @@ mod tests {
     #[test]
     fn digits_switch_screens() {
         let mut app = app();
-        for (index, screen) in Screen::ALL.iter().enumerate() {
-            press(&mut app, KeyCode::Char(char::from(b'1' + index as u8)));
-            assert_eq!(app.screen, *screen);
-            if *screen != Screen::Logs {
+        for screen in Screen::ALL {
+            press(&mut app, KeyCode::Char(screen.nav_key()));
+            assert_eq!(app.screen, screen);
+            if screen != Screen::Logs {
                 assert_eq!(app.selected, 0);
             }
         }
@@ -2896,5 +3260,53 @@ mod tests {
         // Esc closes the modal.
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn usage_screen_switches_window_metric_style_sort_and_scope() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('7'));
+        assert_eq!(app.screen, Screen::Usage);
+        assert_eq!(app.selected, 0);
+        assert!(app.selected_usage_port().is_none());
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected_usage_port().unwrap().port, 4001);
+
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.usage_window, UsageWindow::H1);
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.usage_window, UsageWindow::H24);
+
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.usage_metric, UsageMetric::Tunnels);
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.usage_metric, UsageMetric::Errors502);
+
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.usage_style, UsageStyle::Braille);
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.usage_style, UsageStyle::Mirrored);
+
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.usage_sort, UsageSort::Rate);
+
+        // Key '0' jumps to Firewall (10th screen).
+        press(&mut app, KeyCode::Char('0'));
+        assert_eq!(app.screen, Screen::Firewall);
+    }
+
+    #[test]
+    fn live_screen_hides_probes_by_default_and_toggles_with_p() {
+        let mut app = app();
+        app.switch(Screen::Live);
+        assert!(!app.show_probes);
+        assert_eq!(app.hidden_probe_count(), 1);
+        assert_eq!(app.sorted_live().len(), 2);
+
+        press(&mut app, KeyCode::Char('p'));
+        assert!(app.show_probes);
+        assert_eq!(app.hidden_probe_count(), 0);
+        assert_eq!(app.sorted_live().len(), 3);
     }
 }

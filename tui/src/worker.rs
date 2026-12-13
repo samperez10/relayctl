@@ -7,7 +7,9 @@
 
 use crate::app::Screen;
 use crate::client::Client;
-use crate::model::{AllowEntry, FirewallData, LiveData, NodeRow, PortRow, SecretData, Status};
+use crate::model::{
+    AllowEntry, FirewallData, LiveData, NodeRow, PortRow, SecretData, Status, UsageData,
+};
 use crate::ufw;
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
@@ -24,12 +26,16 @@ pub struct RefreshReq {
     pub root: String,
     pub follow_logs: bool,
     pub also_nodes: bool,
+    pub usage_window: String,
+    pub usage_port: Option<u16>,
+    pub usage_ports: Option<Vec<u16>>,
 }
 
 pub enum RefreshPayload {
     Ports(Vec<PortRow>, Option<Vec<NodeRow>>),
     Nodes(Vec<NodeRow>),
     Live(LiveData),
+    Usage(UsageData),
     Secrets(SecretData),
     Lines(Vec<String>),
     Settings(Vec<(String, Value)>, Vec<AllowEntry>),
@@ -237,6 +243,21 @@ fn run_refresh(client: &Client, req: &RefreshReq) -> RefreshReply {
             .call_within("live", json!({}), Duration::from_secs(5))
             .map(|value| {
                 RefreshPayload::Live(serde_json::from_value::<LiveData>(value).unwrap_or_default())
+            }),
+        Screen::Usage => client
+            .call_within(
+                "usage",
+                json!({
+                    "window": req.usage_window,
+                    "port": req.usage_port,
+                    "ports": req.usage_ports,
+                }),
+                Duration::from_secs(5),
+            )
+            .map(|value| {
+                RefreshPayload::Usage(
+                    serde_json::from_value::<UsageData>(value).unwrap_or_default(),
+                )
             }),
         Screen::Secrets => client
             .call_within("cred.list", json!({}), Duration::from_secs(5))

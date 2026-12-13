@@ -1,5 +1,5 @@
  relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m · user relayd
- 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
+ 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 usage · 8 logs · 9 settings · 0 firewall
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   PORT  NODE                                                  EXIT                LAT  TIER       STATE     PATH   SESS
 ▸ 4001  ss-amsterdam-ii                                       108.181.59.57     268ms  ss         ● up      pass      1

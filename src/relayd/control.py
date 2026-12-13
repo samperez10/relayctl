@@ -38,6 +38,7 @@ OPS = {
     "cred.rotate": "cred_rotate",
     "cred.set": "cred_set",
     "live": "live",
+    "usage": "usage",
     "settings.get": "settings_get",
     "settings.set": "settings_set",
     "allowlist.get": "allowlist_get",

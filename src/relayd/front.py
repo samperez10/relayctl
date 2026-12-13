@@ -120,6 +120,8 @@ class Front:
         self._tunnels = 0
         self._port_tunnels = {}
         self._errors_502 = {}
+        self._bytes_in = {}
+        self._bytes_out = {}
         self._tasks = set()
         self._fails = {}
         self._reject_log = {}
@@ -174,6 +176,21 @@ class Front:
 
     def tunnels_for(self, key):
         return self._port_tunnels.get(key, 0)
+
+    def port_metrics(self):
+        """Return cumulative per-public-port traffic, active tunnel, and 502 counters."""
+        keys = set(self._routes) | set(self._bytes_in) | set(self._bytes_out) | set(self._errors_502)
+        out = {}
+        for key in keys:
+            port = int(key[1])
+            bucket = out.setdefault(
+                port, {"bytes_in": 0, "bytes_out": 0, "tunnels": 0, "errors_502": 0}
+            )
+            bucket["bytes_in"] += int(self._bytes_in.get(key, 0))
+            bucket["bytes_out"] += int(self._bytes_out.get(key, 0))
+            bucket["tunnels"] += int(self._port_tunnels.get(key, 0))
+            bucket["errors_502"] += int(self._errors_502.get(key, 0))
+        return out
 
     @property
     def port_tunnels(self):
@@ -446,7 +463,7 @@ class Front:
             if self.on_tunnel is not None:
                 with contextlib.suppress(Exception):
                     self.on_tunnel(key[1], writer.get_extra_info("peername"), host, port)
-            await self._pump(reader, writer, up_reader, up_writer)
+            await self._pump(key, reader, writer, up_reader, up_writer)
         finally:
             with contextlib.suppress(Exception):
                 up_writer.close()
@@ -465,11 +482,11 @@ class Front:
                     await asyncio.sleep(0.25)
         raise FrontError(f"no upstream through engine port {socks_port}: {last}") from last
 
-    async def _pump(self, client_reader, client_writer, up_reader, up_writer):
+    async def _pump(self, key, client_reader, client_writer, up_reader, up_writer):
         idle = self.limits.idle
         half_close_grace = min(30.0, idle)
 
-        async def pipe(source, sink):
+        async def pipe(source, sink, counter):
             while True:
                 data = await asyncio.wait_for(source.read(CHUNK), idle)
                 if not data:
@@ -477,11 +494,12 @@ class Front:
                         if sink.can_write_eof():
                             sink.write_eof()
                     return
+                counter[key] = counter.get(key, 0) + len(data)
                 sink.write(data)
                 await asyncio.wait_for(sink.drain(), idle)
 
-        t1 = asyncio.create_task(pipe(client_reader, up_writer))
-        t2 = asyncio.create_task(pipe(up_reader, client_writer))
+        t1 = asyncio.create_task(pipe(client_reader, up_writer, self._bytes_out))
+        t2 = asyncio.create_task(pipe(up_reader, client_writer, self._bytes_in))
         tasks = [t1, t2]
         try:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

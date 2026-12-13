@@ -1,5 +1,5 @@
  relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM · 3 tunnels · 2 refused · up 2h 29m
- 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 logs · 8 settings · 9 firewall
+ 1 ports · 2 nodes · 3 check · 4 lines · 5 secrets · 6 live · 7 usage · 8 logs · 9 set · 0 fw
 ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 

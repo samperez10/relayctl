@@ -148,6 +148,8 @@ pub struct Connection {
     pub upload: u64,
     #[serde(default)]
     pub download: u64,
+    #[serde(default)]
+    pub is_probe: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -213,6 +215,78 @@ pub struct FirewallData {
 
 fn default_range() -> [u16; 2] {
     [4001, 4100]
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageTotals {
+    #[serde(default)]
+    pub down: u64,
+    #[serde(default)]
+    pub up: u64,
+    #[serde(default)]
+    pub rate_down: u64,
+    #[serde(default)]
+    pub rate_up: u64,
+    #[serde(default)]
+    pub tunnels: u64,
+    #[serde(default)]
+    pub errors_502: u64,
+    #[serde(default)]
+    pub peak_down_bps: u64,
+    #[serde(default)]
+    pub peak_up_bps: u64,
+    #[serde(default)]
+    pub spark: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeries {
+    #[serde(default)]
+    pub down_bps: Vec<u64>,
+    #[serde(default)]
+    pub up_bps: Vec<u64>,
+    #[serde(default)]
+    pub tunnels: Vec<u64>,
+    #[serde(default)]
+    pub errors_502: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsagePortRow {
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub node: String,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub down: u64,
+    #[serde(default)]
+    pub up: u64,
+    #[serde(default)]
+    pub total_down: u64,
+    #[serde(default)]
+    pub total_up: u64,
+    #[serde(default)]
+    pub rate_down: u64,
+    #[serde(default)]
+    pub rate_up: u64,
+    #[serde(default)]
+    pub tunnels: u64,
+    #[serde(default)]
+    pub errors_502: u64,
+    #[serde(default)]
+    pub spark: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageData {
+    #[serde(default)]
+    pub totals: UsageTotals,
+    #[serde(default)]
+    pub series: UsageSeries,
+    #[serde(default)]
+    pub ports: Vec<UsagePortRow>,
 }
 
 /// A probe or chain result for one port.

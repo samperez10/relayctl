@@ -468,6 +468,57 @@ def cmd_live(args):
     return 0
 
 
+def _fmt_bytes(value):
+    n = float(value or 0)
+    for unit in ("B", "K", "M", "G"):
+        if n < 1024.0 or unit == "G":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024.0
+    return f"{n:.1f}T"
+
+
+def cmd_usage(args):
+    data = client(args).call("usage", window=args.window, port=args.port)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    totals = data.get("totals") or {}
+    scope = f"port {args.port}" if args.port else f"all ({len(data.get('ports') or [])} ports)"
+    print(
+        f"usage [{data.get('window', args.window)}] {scope}: "
+        f"down {_fmt_bytes(totals.get('down'))} ({_fmt_bytes(totals.get('rate_down'))}/s), "
+        f"up {_fmt_bytes(totals.get('up'))} ({_fmt_bytes(totals.get('rate_up'))}/s), "
+        f"tunnels {totals.get('tunnels', 0)}, 502s {totals.get('errors_502', 0)}"
+    )
+    rows = sorted(
+        data.get("ports") or [],
+        key=lambda r: (-(r.get("down", 0) + r.get("up", 0)), r.get("port", 0)),
+    )
+    if args.port:
+        rows = [r for r in rows if r.get("port") == args.port]
+    if not rows:
+        print("no port traffic recorded yet")
+        return 0
+    print(
+        table(
+            [
+                (
+                    r["port"],
+                    r.get("node") or "-",
+                    _fmt_bytes(r.get("down")),
+                    _fmt_bytes(r.get("up")),
+                    f"{_fmt_bytes(r.get('rate_down', 0) + r.get('rate_up', 0))}/s",
+                    r.get("tunnels", 0),
+                    r.get("errors_502", 0),
+                )
+                for r in rows
+            ],
+            ["port", "node", "down", "up", "rate", "tunnels", "502"],
+        )
+    )
+    return 0
+
+
 def cmd_export(args):
     text = client(args).call("export", host=args.host, port=args.port)
     if args.file:
@@ -665,6 +716,17 @@ def build_parser():
     live = sub.add_parser("live", help="active tunnels, as the engine sees them")
     live.add_argument("--json", action="store_true")
     live.set_defaults(handler=cmd_live)
+
+    usage = sub.add_parser("usage", help="per-proxy traffic history and throughput")
+    usage.add_argument(
+        "--window",
+        choices=("15m", "1h", "24h"),
+        default="15m",
+        help="rolling time window (default 15m)",
+    )
+    usage.add_argument("--port", type=int, default=None, help="filter to one public port")
+    usage.add_argument("--json", action="store_true")
+    usage.set_defaults(handler=cmd_usage)
 
     cred = sub.add_parser("cred", help="per-port proxy secrets")
     cred_sub = cred.add_subparsers(dest="action", required=True)

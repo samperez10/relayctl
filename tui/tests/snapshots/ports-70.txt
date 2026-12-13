@@ -1,5 +1,5 @@
  relayd 0.2.0 · engine ● up · 25 ports · 112 nodes · 54M RAM
- relayd › ports [1/9]  every public port, its upstream and its health
+ relayd › ports [1/10] every public port, its upstream and its health
 ──────────────────────────────────────────────────────────────────────
   PORT  NODE                        EXIT                LAT  STATE
 ▸ 4001  ss-amsterdam-ii             108.181.59.57     268ms  ● up

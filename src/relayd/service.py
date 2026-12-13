@@ -16,12 +16,15 @@ import shutil
 import time
 from pathlib import Path
 
+from urllib.parse import urlsplit
+
 from . import VERSION
 from .engines.singbox import SingboxEngine
 from .credentials import CredentialStore
 from .errors import EngineError, FrontError, RelayError, SlotError, StateError
 from .front import Credential, Front, Limits
 from .front_rust import RustFront
+from .metrics import UsageTracker
 from .nodes import Registry
 from .prober import canary as canary_probe
 from .prober import chain as chain_probe
@@ -89,6 +92,7 @@ class Service:
         self.store = StateStore(self.root / "state.json")
         self.stats = StatsStore(self.root / "stats.json")
         self.credentials = CredentialStore(self.root / "credentials.json")
+        self.usage_tracker = UsageTracker(self.root / "usage.json")
         self.state = State()
         self.settings = self.state.settings
         self.table = None
@@ -99,6 +103,7 @@ class Service:
         self._probe_lock = asyncio.Lock()
         self._monitor = None
         self._watchdog = None
+        self._metrics = None
         self._restarting = False
         self._started = 0.0
         self._last_chain = 0.0
@@ -114,6 +119,7 @@ class Service:
         self.settings = self.state.settings
         self.stats.load()
         self.credentials.load()
+        self.usage_tracker.load()
         if self.api_port:
             self.settings.api_port = int(self.api_port)
         if self._auth_grace is not None:
@@ -138,6 +144,7 @@ class Service:
         self._started = time.time()
         self._monitor = asyncio.create_task(self._monitor_loop(), name="relayd-monitor")
         self._watchdog = asyncio.create_task(self._watchdog_loop(), name="relayd-watchdog")
+        self._metrics = asyncio.create_task(self._metrics_loop(), name="relayd-metrics")
         LOG.warning(
             "relayd %s: %d slots, %d nodes in the engine, engine api :%d, front=%s",
             VERSION,
@@ -179,7 +186,7 @@ class Service:
         return Front(self._limits(), on_tunnel=self._tunnel)
 
     async def stop(self):
-        for attribute in ("_watchdog", "_monitor"):
+        for attribute in ("_metrics", "_watchdog", "_monitor"):
             task = getattr(self, attribute)
             setattr(self, attribute, None)
             if task is None:
@@ -188,11 +195,16 @@ class Service:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         if self.front is not None:
+            with contextlib.suppress(Exception):
+                if isinstance(self.front, RustFront):
+                    await self.front.refresh_stats()
+                self.usage_tracker.sample(self.front.port_metrics())
             await self.front.drain(2.0)
             await self.front.stop()
         if self.engine is not None:
             await self.engine.stop()
         self._save_stats()
+        self.usage_tracker.save()
         LOG.warning("relayd stopped")
 
     async def reload(self):
@@ -739,6 +751,18 @@ class Service:
             return None
         return self._ports_by_socks().get(SOCKS_LOW + int(match.group(1)))
 
+    def _probe_hosts(self):
+        hosts = {"api.ipify.org", "ifconfig.me", "icanhazip.com"}
+        for url in (
+            self.settings.probe_url,
+            self.settings.canary_url,
+            self.settings.chain_url,
+        ):
+            host = (urlsplit(str(url or "")).hostname or "").lower()
+            if host:
+                hosts.add(host)
+        return hosts
+
     async def live(self):
         """Active tunnels as the engine sees them, mapped to public ports."""
         empty = {"connections": [], "download": 0, "upload": 0, "available": False}
@@ -749,19 +773,23 @@ class Service:
         except (EngineError, ValueError):
             return empty
         nodes = {node.tag: node.id for node in self.registry.nodes()}
+        probe_hosts = self._probe_hosts()
         rows = []
         for item in data.get("connections") or []:
             meta = item.get("metadata") or {}
             chains = item.get("chains") or []
+            host = meta.get("host") or meta.get("destinationIP") or ""
+            port = self._port_for_inbound(item.get("rule"))
             rows.append(
                 {
-                    "port": self._port_for_inbound(item.get("rule")),
+                    "port": port,
                     "node": nodes.get(chains[0], chains[0]) if chains else "",
-                    "host": meta.get("host") or meta.get("destinationIP") or "",
+                    "host": host,
                     "destination": f"{meta.get('destinationIP')}:{meta.get('destinationPort')}",
                     "source": meta.get("sourceIP") or "",
                     "upload": int(item.get("upload") or 0),
                     "download": int(item.get("download") or 0),
+                    "is_probe": bool(host and host.lower() in probe_hosts),
                 }
             )
         rows.sort(key=lambda row: (row["port"] is None, row["port"] or 0))
@@ -771,6 +799,24 @@ class Service:
             "upload": int(data.get("uploadTotal") or 0),
             "available": True,
         }
+
+    async def usage(self, window="15m", port=None, ports=None):
+        """Time-series traffic & error telemetry across all ports or a selected subset."""
+        if self.front is not None:
+            if isinstance(self.front, RustFront) and self.front.running:
+                await self.front.refresh_stats()
+            if time.time() - self.usage_tracker._last_sample_at >= 2.0:
+                self.usage_tracker.sample(self.front.port_metrics())
+        slot_meta = {}
+        for slot in self.state.slots:
+            node = self.registry.get(slot.node_id) if self.registry.assigned(slot.node_id) else None
+            slot_meta[int(slot.port)] = {
+                "node": slot.node_id,
+                "tier": node.tier if node is not None else "",
+            }
+        return self.usage_tracker.snapshot(
+            window=window, port=port, ports=ports, slot_meta=slot_meta
+        )
 
     async def _probe_ids(self, ids):
         if not ids:
@@ -1215,6 +1261,24 @@ class Service:
             except Exception:  # noqa: BLE001  (supervision must never kill the daemon)
                 LOG.exception("watchdog recovery failed; retrying in %ss", int(delay))
                 delay = min(delay * 2, WATCHDOG_MAX)
+
+    async def _metrics_loop(self):
+        """Sample per-port traffic counters every 10s into fixed ring buffers."""
+        ticks = 0
+        while True:
+            await asyncio.sleep(10.0)
+            ticks += 1
+            try:
+                if self.front is not None:
+                    if isinstance(self.front, RustFront) and self.front.running:
+                        await self.front.refresh_stats()
+                    self.usage_tracker.sample(self.front.port_metrics())
+                if ticks % 30 == 0:
+                    self.usage_tracker.save()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                LOG.exception("usage metrics sampling failed")
 
     async def _monitor_loop(self):
         await asyncio.sleep(random.uniform(1.0, 3.0))
